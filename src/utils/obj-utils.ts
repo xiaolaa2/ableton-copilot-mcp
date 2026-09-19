@@ -11,10 +11,12 @@ import { Song } from 'ableton-js/ns/song'
 import { ableton } from '../ableton.js'
 import { Namespace } from 'ableton-js/ns/index'
 import { DeviceParameter, RawDeviceParameter } from 'ableton-js/ns/device-parameter'
-import { Device, DeviceType, RawDevice } from 'ableton-js/ns/device'
+import { Device, RawDevice } from 'ableton-js/ns/device'
 import { Chain, RawChain } from 'ableton-js/ns/chain'
 import { DrumPad, RawDrumPad } from 'ableton-js/ns/drum-pad'
+import { DrumChain } from 'ableton-js/ns/drum-chain'
 import { MixerDevice } from 'ableton-js/ns/mixer-device'
+import { ChainMixerDevice } from 'ableton-js/ns/chain-mixer-device'
 import { logger } from '../main.js'
 import { CuePoint } from 'ableton-js/ns/cue-point'
 import { Scene } from 'ableton-js/ns/scene'
@@ -46,7 +48,7 @@ function abbreviateNoteFields(note: Record<string, any>): Record<string, any> {
     return result
 }
 
-export function modifyObjProps<T extends Namespace<any, any, SP, any>, SP>(
+export async function modifyObjProps<T extends Namespace<any, any, SP, any>, SP>(
     obj: T,
     property: Partial<SP>,
     zodSchema: z.ZodObject<z.ZodRawShape, 'strip', z.ZodTypeAny, any, any>
@@ -66,7 +68,13 @@ export function modifyObjProps<T extends Namespace<any, any, SP, any>, SP>(
             promiseArray.push(obj.set(typedKey, value))
         }
     }
-    return Promise.allSettled(promiseArray)
+    const results = await Promise.allSettled(promiseArray)
+    const failures = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected')
+    if (failures.length) {
+        throw new AggregateError(failures.map(result => result.reason),
+            `Failed to update ${failures.length} propert${failures.length === 1 ? 'y' : 'ies'}: ${failures.map(result => String(result.reason)).join('; ')}`)
+    }
+    return results
 }
 
 export async function getObjProps<
@@ -138,7 +146,7 @@ export async function batchModifyTrackProp(tracks: { track_id: string, property:
                     if (parameter instanceof DeviceParameter) {
                         await modifyDeviceParameterVal(parameter, value)
                     } else {
-                        mixerDevice.set(typedKey, value)
+                        await mixerDevice.set(typedKey, value)
                     }
                 }
             }
@@ -156,7 +164,7 @@ export async function getTrackProps(
         const typedKey = key as keyof typeof props
         const value = props[typedKey]
         if (Array.isArray(value) && value.length > 0) {
-            if (value[0] instanceof Device) {
+            if (key === 'devices') {
                 props[typedKey] = (value as Device[]).map(device => device.raw)
             } else if (value[0] instanceof Clip) {
                 props[typedKey] = value.map(clip => clip.raw)
@@ -187,17 +195,11 @@ export async function getClipProps(
     clip: Clip,
     scheme: z.infer<typeof ClipGettableProp>
 ) {
-    let notes: any[] = []
-    if (scheme.notes) {
-        delete scheme.notes
-        const rawNotes = await getAllNotes(clip)
-        notes = rawNotes.map(abbreviateNoteFields)
-    }
-    const res = await getObjProps(clip, scheme)
-    return {
-        ...res,
-        notes
-    }
+    const { notes, selected_notes, ...properties } = scheme
+    const res = await getObjProps(clip, properties)
+    if (notes) res.notes = (await getAllNotes(clip)).map(abbreviateNoteFields)
+    if (selected_notes) res.selected_notes = (await clip.getSelectedNotesExtended()).map(abbreviateNoteFields)
+    return res
 }
 
 /**
@@ -280,7 +282,7 @@ export async function getDeviceProps(
                 props[typedKey] = await Promise.all((value as DeviceParameter[]).map(parameter => {
                     return getDeviceParamterProps(parameter)
                 }))
-            } else if (firstValue instanceof Chain) {
+            } else if (firstValue instanceof Chain || firstValue instanceof DrumChain) {
                 props[typedKey] = (value as Chain[]).map(chain => chain.raw)
             } else if (firstValue instanceof DrumPad) {
                 props[typedKey] = (value as DrumPad[]).map(pad => pad.raw)
@@ -328,12 +330,16 @@ export async function getChainProps(
         const typedKey = key as keyof typeof props
         const value = props[typedKey]
         if (Array.isArray(value) && value.length > 0) {
-            const firstValue = value[0]
-            if (firstValue instanceof Device) {
+            if (key === 'devices') {
                 props[typedKey] = (value as Device[]).map(device => device.raw)
             }
-        } else if (value instanceof MixerDevice) {
-            props[typedKey] = await getMixerDeviceProps(value)
+        } else if (value instanceof ChainMixerDevice) {
+            const mixer = await getObjProps(value, { volume: true, panning: true, sends: true, chain_activator: true })
+            for (const [name, parameter] of Object.entries(mixer)) {
+                if (parameter instanceof DeviceParameter) mixer[name] = await getDeviceParamterProps(parameter)
+                else if (Array.isArray(parameter)) mixer[name] = await Promise.all(parameter.map(getDeviceParamterProps))
+            }
+            props[typedKey] = mixer
         }
     }
     return props
@@ -380,7 +386,7 @@ export async function getDrumPadProps(
         const value = props[typedKey]
         if (Array.isArray(value) && value.length > 0) {
             const firstValue = value[0]
-            if (firstValue instanceof Chain) {
+            if (firstValue instanceof Chain || firstValue instanceof DrumChain) {
                 props[typedKey] = (value as Chain[]).map(chain => chain.raw)
             }
         }
@@ -457,7 +463,7 @@ export async function getClipSlotProps(clipSlot: ClipSlot) {
         const typedKey = key as keyof typeof props
         const value = props[typedKey]
         if (value instanceof Clip) {
-            props[typedKey] = getClipProps(value, ClipGettableProp)
+            props[typedKey] = value.raw
         } else {
             props[typedKey] = value
         }
@@ -480,7 +486,7 @@ export function getRawTrackById(trackId: string): RawTrack {
         name: '',
         color: 0,
         color_index: 0,
-        is_foldable: false,
+        type: 'midi',
         is_grouped: false,
         mute: false,
         solo: false,
@@ -576,7 +582,7 @@ export function getRawDeviceById(id: string): RawDevice {
     return {
         id: id,
         name: '',
-        type: DeviceType.Undefined,
+        type: 'undefined',
         class_name: '',
     }
 }

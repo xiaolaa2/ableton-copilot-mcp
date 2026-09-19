@@ -8,6 +8,7 @@ import { getDeviceParamterProps, modifyDeviceParameterVal } from '../utils/obj-u
 import { ErrorTypes } from '../mcp/error-handler.js'
 import { ableton } from '../ableton.js'
 import { getNotes } from '../utils/clip-utils.js'
+import { createArrangementMidiClip } from '../utils/track-utils.js'
 
 class TrackTools {
 
@@ -28,40 +29,13 @@ class TrackTools {
         description: 'Creates an empty MIDI clip on the track and returns the created clip information',
         paramsSchema: {
             track_id: z.string(),
-            length: z.number().describe('Length is given in beats and must be a greater value than 0.0.'),
-            time: commomProp.time,
+            length: z.number().positive().describe('Length is given in beats and must be a greater value than 0.0.'),
+            time: commomProp.time.min(0),
         }
     })
     async createEmptyMidiClip({ track_id, length, time }: { track_id: string, length: number, time: number }) {
-        // Get track object
-        const track = getTrackById(track_id)
-
-        // Get all clip slots from the track
-        const clipSlots = await track.get('clip_slots')
-        const lastClipSlot = clipSlots.at(-1)
-
-        // Check if there is an available clip slot
-        if (!lastClipSlot) {
-            throw new Error('No clip slot available')
-        }
-
-        // Check if last slot has clip, delete if exists
-        const hasExistingClip = await lastClipSlot.get('has_clip')
-        if (hasExistingClip) {
-            await lastClipSlot.deleteClip()
-        }
-
-        // Create new empty MIDI clip
-        await lastClipSlot.createClip(length)
-
-        // Get newly created clip and duplicate to arrangement view
-        const newlyCreatedClip = await lastClipSlot.get('clip')
-        if (newlyCreatedClip) {
-            const clip = await track.duplicateClipToArrangement(newlyCreatedClip, time)
-            return Result.data(clip.raw)
-        }
-
-        throw new Error('Failed to create MIDI clip')
+        const clip = await createArrangementMidiClip(getTrackById(track_id), length, time, ableton.application)
+        return Result.data(clip.raw)
     }
 
     @tool({
@@ -197,33 +171,15 @@ in one call. Each entry is isolated - one failure doesn't fail the rest of the b
         paramsSchema: {
             clips: z.array(z.object({
                 track_id: z.string(),
-                length: z.number().describe('Length is given in beats and must be a greater value than 0.0.'),
-                time: commomProp.time,
+                length: z.number().positive().describe('Length is given in beats and must be a greater value than 0.0.'),
+                time: commomProp.time.min(0),
             }))
         }
     })
     async createClipsBatch({ clips }: { clips: { track_id: string, length: number, time: number }[] }) {
         const results = await Promise.all(clips.map(async ({ track_id, length, time }) => {
             try {
-                const track = getTrackById(track_id)
-                const clipSlots = await track.get('clip_slots')
-                const lastClipSlot = clipSlots.at(-1)
-                if (!lastClipSlot) {
-                    throw new Error('No clip slot available')
-                }
-
-                const hasExistingClip = await lastClipSlot.get('has_clip')
-                if (hasExistingClip) {
-                    await lastClipSlot.deleteClip()
-                }
-
-                await lastClipSlot.createClip(length)
-                const newlyCreatedClip = await lastClipSlot.get('clip')
-                if (!newlyCreatedClip) {
-                    throw new Error('Failed to create MIDI clip')
-                }
-
-                const clip = await track.duplicateClipToArrangement(newlyCreatedClip, time)
+                const clip = await createArrangementMidiClip(getTrackById(track_id), length, time, ableton.application)
                 return { track_id, status: 'ok' as const, clip: clip.raw }
             } catch (error) {
                 return { track_id, status: 'error' as const, error: error instanceof Error ? error.message : String(error) }

@@ -7,6 +7,7 @@ import { getSongProperties, getSongViewProps, modifySongProp, modifySongViewProp
 import { ableton } from '../ableton.js'
 import { recordByTimeRange } from '../utils/record-utils.js'
 import { logger } from '../main.js'
+import { createCuePoint, deleteCuePoint } from '../utils/cue-utils.js'
 
 class SongTools {
 
@@ -32,13 +33,14 @@ for a single track with an unusual name/state and take the whole list down with 
         const tracks = await ableton.song.get('tracks')
         const returnTracks = await ableton.song.get('return_tracks')
 
-        const results: { index: number | string, id: string, name: string }[] = []
+        const results: { index: number | string, id: string, name: string, type: string, error?: string }[] = []
 
         await Promise.all(tracks.map(async (track, index) => {
             try {
                 const name = await track.get('name')
-                results[index] = { index, id: track.raw.id, name }
+                results[index] = { index, id: track.raw.id, name, type: track.raw.type }
             } catch (error) {
+                results[index] = { index, id: track.raw.id, name: track.raw.name, type: track.raw.type, error: String(error) }
                 logger.warn(`Failed to get name for track ${track.raw.id}: ${error instanceof Error ? error.message : String(error)}`)
             }
         }))
@@ -46,14 +48,14 @@ for a single track with an unusual name/state and take the whole list down with 
         const returnResults = await Promise.all(returnTracks.map(async (track, index) => {
             try {
                 const name = await track.get('name')
-                return { index: `return_${index}`, id: track.raw.id, name }
+                return { index: `return_${index}`, id: track.raw.id, name, type: 'return' }
             } catch (error) {
                 logger.warn(`Failed to get name for return track ${track.raw.id}: ${error instanceof Error ? error.message : String(error)}`)
-                return null
+                return { index: `return_${index}`, id: track.raw.id, name: track.raw.name, type: 'return', error: String(error) }
             }
         }))
 
-        return [...results.filter(Boolean), ...returnResults.filter((r): r is NonNullable<typeof r> => r !== null)]
+        return [...results, ...returnResults]
     }
 
     @tool({
@@ -145,42 +147,17 @@ for a single track with an unusual name/state and take the whole list down with 
 
     @tool({
         name: 'create_cue_point',
-        description: `Create an arrangement locator (cue point) at the given time, optionally renamed. If the song is
+        description: `Create an arrangement locator (cue point) at the given time, optionally renamed. Existing cues are preserved and reported as errors. Stop recording first. If the song is
 currently playing, playback is paused first and resumed afterwards - jumping the playhead to set a cue while the transport
 is running can drift the actual cue time away from what was requested.`,
         paramsSchema: {
-            time: commomProp.time,
+            time: commomProp.time.min(0),
             name: z.string().optional().describe('name for the new cue point; leave unset to use the default Live-assigned name'),
         }
     })
     async createCuePoint({ time, name }: { time: number, name?: string }) {
-        const wasPlaying = await ableton.song.get('is_playing')
-        if (wasPlaying) {
-            await ableton.song.set('is_playing', false)
-        }
-
-        const originalTime = await ableton.song.get('current_song_time')
-        try {
-            await ableton.song.set('current_song_time', time)
-            await ableton.song.setOrDeleteCue()
-
-            const cuePoints = await ableton.song.get('cue_points', false)
-            const created = cuePoints.find(c => c.raw.time === time)
-            if (!created) {
-                throw new Error(`Failed to create cue point at time ${time} - it may already exist, or the transport moved before the cue could be set.`)
-            }
-
-            if (name) {
-                await created.set('name', name)
-            }
-
-            return Result.data({ id: created.raw.id, name: name ?? created.raw.name, time })
-        } finally {
-            await ableton.song.set('current_song_time', originalTime)
-            if (wasPlaying) {
-                await ableton.song.set('is_playing', true)
-            }
-        }
+        const cue = await createCuePoint(ableton.song, time, name === undefined ? undefined : async cue => { await cue.set('name', name) })
+        return Result.data({ id: cue.raw.id, name: name ?? cue.raw.name, time: cue.raw.time })
     }
 
     @tool({
@@ -192,29 +169,8 @@ paused first and resumed afterwards, for the same reason as create_cue_point.`,
         }
     })
     async deleteCuePoint({ id }: { id: string }) {
-        const wasPlaying = await ableton.song.get('is_playing')
-        if (wasPlaying) {
-            await ableton.song.set('is_playing', false)
-        }
-
-        const originalTime = await ableton.song.get('current_song_time')
-        try {
-            const cuePoints = await ableton.song.get('cue_points', false)
-            const target = cuePoints.find(c => c.raw.id === id)
-            if (!target) {
-                throw new Error(`Cue point ${id} not found`)
-            }
-
-            await ableton.song.set('current_song_time', target.raw.time)
-            await ableton.song.setOrDeleteCue()
-
-            return Result.ok()
-        } finally {
-            await ableton.song.set('current_song_time', originalTime)
-            if (wasPlaying) {
-                await ableton.song.set('is_playing', true)
-            }
-        }
+        await deleteCuePoint(ableton.song, id)
+        return Result.ok()
     }
 
     @tool({
@@ -226,7 +182,7 @@ paused first and resumed afterwards, for the same reason as create_cue_point.`,
             2. Set the recording track's input routing to Resample or a specific audio track/input routing(get from get_track_available_input_routings tool)
             3. After recording, disable the track's record mode`,
         paramsSchema: {
-            start_time: commomProp.time,
+            start_time: commomProp.time.min(0),
             end_time: z.number().describe('[int] end time of record'),
         }
     })

@@ -10,6 +10,8 @@
     "debug": "tsc && npx -y @modelcontextprotocol/inspector node dist/main.js ",
     "test": "vitest",
     "test:run": "vitest run",
+    "test:integration": "npm run build && vitest run --config vitest.integration.config.ts",
+    "test:smoke": "npm run build && node tests/smoke.mjs",
     "test:ui": "vitest --ui",
     "test:coverage": "vitest --coverage",
     "lint": "eslint . --ext .ts",
@@ -18,7 +20,9 @@
     "publish-npm": "npm publish",
     "release:major": "npm version major && git push --follow-tags",
     "release:minor": "npm version minor && git push --follow-tags",
-    "release:patch": "npm version patch && git push --follow-tags"
+    "release:patch": "npm version patch && git push --follow-tags",
+    "test:live": "npm run build && node tests/live-acceptance.mjs",
+    "test:reconnect": "npm run build && node tests/live-reconnect.mjs"
   },
   "keywords": [
     "ableton",
@@ -55,7 +59,7 @@
   "dependencies": {
     "@modelcontextprotocol/sdk": "^1.10.2",
     "@types/sql.js": "^1.4.9",
-    "ableton-js": "4.0.4",
+    "ableton-js": "5.0.2",
     "async-mutex": "^0.5.0",
     "reflect-metadata": "^0.2.2",
     "sql.js": "^1.13.0",
@@ -65,6 +69,9 @@
     "zod": "^3.24.3"
   },
   "type": "module",
+  "engines": {
+    "node": ">=22.16.0"
+  },
   "packageManager": "yarn@4.9.1",
   "publishConfig": {
     "access": "public"

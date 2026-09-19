@@ -18,31 +18,33 @@ export function createConsoleLogger(): Logger {
     }
 }
 
-/**
- * Recursively copy a folder
- */
-function copyFolderSync(source: string, target: string) {
-    // Create target folder if it doesn't exist
-    if (!fs.existsSync(target)) {
-        fs.mkdirSync(target, { recursive: true })
-    }
-
-    // Read all items from source folder
-    const items = fs.readdirSync(source)
-
-    // Copy each item
-    for (const item of items) {
-        const sourcePath = path.join(source, item)
-        const targetPath = path.join(target, item)
-
-        // Check if it's a file or folder
-        const stat = fs.statSync(sourcePath)
-
-        if (stat.isFile()) {
-            fs.copyFileSync(sourcePath, targetPath)
-        } else if (stat.isDirectory()) {
-            copyFolderSync(sourcePath, targetPath)
+/** Stage the complete v5 script, keep a backup, and preserve v5 connection settings. */
+export function installRemoteScripts(source: string, target: string): string | undefined {
+    const parent = path.dirname(target)
+    fs.mkdirSync(parent, { recursive: true })
+    const staging = fs.mkdtempSync(path.join(parent, '.AbletonJS-install-'))
+    let backup: string | undefined
+    try {
+        fs.cpSync(source, staging, { recursive: true })
+        const existingConfig = path.join(target, 'Config.py')
+        if (fs.existsSync(existingConfig)) {
+            const config = fs.readFileSync(existingConfig, 'utf8')
+            // A v4 configuration cannot replace v5's WebSocket configuration.
+            if (config.includes('WEBSOCKET_PORT')) fs.writeFileSync(path.join(staging, 'Config.py'), config)
         }
+        if (fs.existsSync(target)) {
+            backup = `${target}.backup-${Date.now()}`
+            fs.renameSync(target, backup)
+        }
+        try {
+            fs.renameSync(staging, target)
+        } catch (error) {
+            if (backup) fs.renameSync(backup, target)
+            throw error
+        }
+        return backup
+    } finally {
+        if (fs.existsSync(staging)) fs.rmSync(staging, { recursive: true, force: true })
     }
 }
 
@@ -81,40 +83,16 @@ export function installAbletonJsScripts(logger?: Logger) {
         }
     }
 
-    // Determine User Library path based on operating system
-    const username = os.userInfo().username
-    let userLibraryPath = ''
-
-    if (process.platform === 'win32') {
-        userLibraryPath = path.join('C:', 'Users', username, 'Documents', 'Ableton', 'User Library')
-    } else if (process.platform === 'darwin') {
-        userLibraryPath = path.join('/Users', username, 'Music', 'Ableton', 'User Library')
-    } else {
-        throw new Error('Unsupported operating system')
+    let userLibraryPath = process.env.ABLETON_USER_LIBRARY
+    if (!userLibraryPath) {
+        if (process.platform === 'win32') userLibraryPath = path.join(os.homedir(), 'Documents', 'Ableton', 'User Library')
+        else if (process.platform === 'darwin') userLibraryPath = path.join(os.homedir(), 'Music', 'Ableton', 'User Library')
+        else throw new Error('Set ABLETON_USER_LIBRARY to install into a custom User Library')
     }
+    if (!path.isAbsolute(userLibraryPath)) throw new Error('ABLETON_USER_LIBRARY must be an absolute path')
 
-    // Create Remote Scripts folder (if it doesn't exist)
-    const remoteScriptsPath = path.join(userLibraryPath, 'Remote Scripts')
-    const abletonJSTargetPath = path.join(remoteScriptsPath, 'AbletonJS')
-
-    if (!fs.existsSync(remoteScriptsPath)) {
-        fs.mkdirSync(remoteScriptsPath, { recursive: true })
-    }
-
-    // If target folder exists, delete it first
-    if (fs.existsSync(abletonJSTargetPath)) {
-        fs.rmSync(abletonJSTargetPath, { recursive: true, force: true })
-    }
-
-    // Copy ableton-js midi-script to target path
-    if (typeof fs.cpSync === 'function') {
-        // Use Node.js v16.7.0+ cpSync
-        fs.cpSync(abletonJSPath, abletonJSTargetPath, { recursive: true })
-    } else {
-        // Compatible with older Node.js versions
-        copyFolderSync(abletonJSPath, abletonJSTargetPath)
-    }
-
-    log.debug(`AbletonJS scripts installed successfully.Source: ${abletonJSPath} Target: ${abletonJSTargetPath}`)
-
-} 
+    const target = path.join(userLibraryPath, 'Remote Scripts', 'AbletonJS')
+    const backup = installRemoteScripts(abletonJSPath, target)
+    if (backup) log.debug(`Previous AbletonJS script backed up to ${backup}`)
+    log.debug(`AbletonJS v5 scripts installed to ${target}. Restart Live and reselect AbletonJS in Control Surface settings.`)
+}

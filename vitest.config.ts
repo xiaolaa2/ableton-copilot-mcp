@@ -6,8 +6,7 @@ export default defineConfig({
     test: {
         environment: 'node',
         globals: true,
-        setupFiles: ['./tests/setup.ts'],
-        include: ['tests/**/*.{test,spec}.{js,mjs,cjs,ts,mts,cts,jsx,tsx}'],
+        include: ['tests/unit/**/*.test.ts'],
         coverage: {
             provider: 'v8',
             reporter: ['text', 'json', 'html']

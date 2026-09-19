@@ -2,6 +2,32 @@
 
 All notable changes to this project will be documented in this file.
 
+
+## Unreleased
+
+### Breaking changes
+
+- Upgrade to ableton-js 5.0.2 (WebSockets), requiring Node.js 22.16+ and Live 11/12. Reinstall the bundled Remote Script; Live 10 is no longer supported.
+- Align tool schemas with v5: string enums for monitoring, panning, clip launch and warp modes; rack return chains are exposed as `return_chains`.
+
+### Features
+
+- Integrate the track listing and cue point tools proposed in PR #19, with duplicate-cue protection and transport restoration.
+- Integrate the Rack Chain and Drum Pad tools proposed in PR #18, adapted to v5 objects and chain mixers.
+- Add configurable WebSocket connection settings and a Remote Script installer that backs up previous installations and preserves v5 settings.
+
+### Fixes
+
+- Create arrangement MIDI clips directly on Live 12.2+; retain safe Session staging on Live 11 and Live 12.0–12.1. Preserve existing Session clips and serialize creation on the same track.
+- Report failed property writes instead of silently returning success.
+- Make timed recording explicitly start at the requested position, respect count-in, settle on manual stop, and restore the start marker and loop setting.
+- Resume cue playback from the restored playhead rather than restarting from the song start marker.
+
+### Tests
+
+- Add isolated regression tests and an offline MCP stdio smoke test; keep real Live integration tests opt-in.
+- Run build, unit tests, MCP smoke and lint in CI; require CI success before publishing.
+
 ## [0.9.0](https://github.com/xiaolaa2/ableton-copilot-mcp/compare/v0.8.0...v0.9.0) (2026-03-14)
 
 

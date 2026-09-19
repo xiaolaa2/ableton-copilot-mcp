@@ -21,7 +21,7 @@ async function processToolReq(
     
     try {
         // Check Ableton connection status
-        if (!skipAbletonCheck && !ableton.isConnected()) {
+        if (!skipAbletonCheck && !ableton?.isConnected()) {
             throw ErrorTypes.ABLETON_ERROR('Ableton is not connected, please check if Ableton is running.')
         }
 

@@ -1,8 +1,8 @@
 # ableton-copilot-mcp
 
 <div align="center">
-  <img src="https://img.shields.io/badge/Ableton%20Live-12-9cf" alt="Ableton Live 版本">
-  <img src="https://img.shields.io/badge/Node.js-20%2B-green" alt="Node.js 版本">
+  <img src="https://img.shields.io/badge/Ableton%20Live-11%2F12-9cf" alt="Ableton Live 版本">
+  <img src="https://img.shields.io/badge/Node.js-22.16%2B-green" alt="Node.js 版本">
   <img src="https://img.shields.io/badge/TypeScript-5.8.2-blue" alt="TypeScript 版本">
   <img src="https://img.shields.io/badge/License-MIT-yellow" alt="许可证">
 </div>
@@ -61,7 +61,7 @@ https://github.com/user-attachments/assets/0c83be0b-7dac-4519-b617-04bb28c9927e
 ## 📥 安装
 
 ### 必备条件 
-- **Node.js** 环境：确保已安装 Node.js（建议 v20+），并可正常使用 `npx` 命令
+- **Node.js** 环境：确保已安装 Node.js（要求 v22.16+），并可正常使用 `npx` 命令
   > 🔗 下载链接：[Node.js 官网](https://nodejs.org/)
 
 ### 安装步骤
@@ -168,9 +168,9 @@ https://github.com/user-attachments/assets/0c83be0b-7dac-4519-b617-04bb28c9927e
 
 | Ableton Live 版本 | 测试状态 |
 | ----------------- | ------- |
-| 12.1.10           | ✅ 已测试可用 |
-| 11.x              | ⚠️ 待测试 |
-| 10.x              | ⚠️ 待测试 |
+| 12.x              | 上游支持；本轮本机实测待完成 |
+| 11.x              | 上游支持；本轮本机实测待完成 |
+| 10.x              | ableton-js 5.x 不再支持 |
 
 ## 🤝 贡献
 
@@ -182,3 +182,30 @@ https://github.com/user-attachments/assets/0c83be0b-7dac-4519-b617-04bb28c9927e
 
 ## ⚠️ 免责声明
 这是一个第三方集成项目，并非由 Ableton 官方开发。
+
+
+## 升级到 ableton-js 5.x
+
+当前开发分支使用 `ableton-js@5.0.2`，要求 **Node.js 22.16+** 和 **Ableton Live 11/12**，不再支持 Live 10。必须重新安装本版本附带的 AbletonJS Remote Script：旧版 UDP 脚本无法与新版 WebSocket 客户端通信。源码安装时先执行 `yarn build`、`node bin/cli.js --install-scripts`，再重启 Live 并在 Control Surface 设置中选择 AbletonJS。
+
+安装器会在安装目录旁备份旧脚本。升级已有 v5 脚本时保留 `Config.py` 配置；从 v4 升级时使用新版 WebSocket 默认配置。若 User Library 不在默认位置，可设置绝对路径环境变量 `ABLETON_USER_LIBRARY`。
+
+默认连接地址为 `127.0.0.1:39031`。可在 MCP 客户端中设置 `ABLETON_HOST`、`ABLETON_PORT`、`ABLETON_PASSWORD`；它们必须与 Remote Script 的 `Config.py` 中 `WEBSOCKET_HOST`、`WEBSOCKET_PORT`、`PASSWORD` 对应。
+
+新增轨道列表、定位点创建/删除、Rack Chain 和 Drum Pad 属性读写工具。设备返送链字段为 `return_chains`（数组）。部分写入参数改用字符串枚举：监听状态 `IN/AUTO/OFF`、声像模式 `stereo/stereo_split`、触发模式 `trigger/gate/toggle/repeat`、Warp 模式 `beats/tones/texture/repitch/complex/rex/complex_pro`。完整取值以工具参数 Schema 为准。
+
+Live 12.2+ 通过原生 API 直接创建编排 MIDI 片段，不需要空的 Session 槽位。Live 11 和 Live 12.0–12.1 仍使用空 Session 槽位暂存，不会删除已有片段，临时片段会在复制后清理；这些旧版本全部槽位占用时请先添加空场景。定位点编辑会拒绝重复位置和录音中的操作，并在异常后尝试恢复播放状态。批量音符写入仍不创建撤销快照。
+
+## 开发验证
+
+- `yarn build`：TypeScript 构建。
+- `yarn test:run`：单元测试，不依赖运行中的 Live。
+- `yarn test:smoke`：构建并验证真实 MCP stdio 启动及未连接 Live 的错误处理。
+- `yarn lint`：检查源码和测试。
+- `yarn test:integration`：显式连接 Live，运行只读集成测试。
+- `ABLETON_EMPTY_SET_TEST=1 yarn test:live`：在空白临时工程中运行写入验收（需要 Core Library 的 505 Core Kit）。
+- `yarn test:reconnect`：保持 MCP 运行，手动重启 Live，检查自动恢复连接。
+
+已通过 Live 12.4.6 真机验收；Live 11 尚未实测。录制验收覆盖传输与停止逻辑，不包含实际音频采集。上游部分枚举读取会返回数字字符串，写入仍使用名称，详见验证清单。
+
+本机 Live 验收和发布步骤见 [v5 验证清单](docs/upgrade-v5.md)。

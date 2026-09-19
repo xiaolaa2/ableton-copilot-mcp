@@ -31,15 +31,15 @@ class DeviceTools {
     })
     async setDeviceParameter({ parameter_id, value }: { parameter_id: string, value: any }) {
         const parameter = getDeviceParameterById(parameter_id)
-        modifyDeviceParameterVal(parameter, value)
+        await modifyDeviceParameterVal(parameter, value)
         return Result.ok()
     }
 
     @tool({
         name: 'get_chain_properties',
         description: `Get properties of a chain inside a rack device (Instrument/Audio Effect/MIDI Effect Rack). Get a
-chain_id from get_device_properties({device_id, properties: {chains: true}}) on a rack device (or {return_chain: true} for
-an effect rack's return chain, or {drum_pads: true} on a Drum Rack device then {chains: true} on a get_drum_pad_properties
+chain_id from get_device_properties({device_id, properties: {chains: true}}) on a rack device (or {return_chains: true} for
+a rack's return chains, or {drum_pads: true} on a Drum Rack device then {chains: true} on a get_drum_pad_properties
 call). To get specific properties, set the corresponding property name to true in the properties parameter.`,
         paramsSchema: {
             chain_id: z.string(),

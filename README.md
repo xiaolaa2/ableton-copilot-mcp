@@ -1,8 +1,8 @@
 # ableton-copilot-mcp
 
 <div align="center">
-  <img src="https://img.shields.io/badge/Ableton%20Live-12-9cf" alt="Ableton Live Version">
-  <img src="https://img.shields.io/badge/Node.js-20%2B-green" alt="Node.js Version">
+  <img src="https://img.shields.io/badge/Ableton%20Live-11%2F12-9cf" alt="Ableton Live Version">
+  <img src="https://img.shields.io/badge/Node.js-22.16%2B-green" alt="Node.js Version">
   <img src="https://img.shields.io/badge/TypeScript-5.8.2-blue" alt="TypeScript Version">
   <img src="https://img.shields.io/badge/License-MIT-yellow" alt="License">
 </div>
@@ -61,7 +61,7 @@ https://github.com/user-attachments/assets/8d635c4c-a1f2-44be-93ae-062038d14c71
 ## 📥 Installation
 
 ### Prerequisites
-- **Node.js** environment: Ensure Node.js is installed (v20+ recommended) and the `npx` command is available
+- **Node.js** environment: Ensure Node.js is installed (v22.16+ required) and the `npx` command is available
   > 🔗 Download: [Node.js official website](https://nodejs.org/)
 
 ### Installation Steps
@@ -166,9 +166,9 @@ Compatibility primarily depends on the version support of the [ableton-js](https
 
 | Ableton Live Version | Test Status |
 | -------------------- | ----------- |
-| 12.1.10              | ✅ Tested and working |
-| 11.x                 | ⚠️ Not tested yet |
-| 10.x                 | ⚠️ Not tested yet |
+| 12.x                 | Supported by upstream; local Live validation pending |
+| 11.x                 | Supported by upstream; local Live validation pending |
+| 10.x                 | Not supported with ableton-js 5.x |
 
 ## 🤝 Contributing
 
@@ -180,3 +180,30 @@ This project is licensed under the [MIT License](./LICENSE).
 
 ## ⚠️ Disclaimer
 This is a third-party integration and not made by Ableton.
+
+
+## Upgrading to ableton-js 5.x
+
+This development branch uses `ableton-js@5.0.2`, Node.js **22.16+**, and Ableton Live **11/12**. Live 10 is no longer supported. Reinstall the bundled AbletonJS Remote Script: the old UDP script cannot communicate with the new WebSocket client. From a source checkout, run `yarn build` and `node bin/cli.js --install-scripts`, then restart Live and select AbletonJS in Control Surface settings.
+
+The installer backs up the existing script beside its installation directory. Existing v5 `Config.py` settings are preserved; v4 installs receive the new WebSocket defaults. Set `ABLETON_USER_LIBRARY` to an absolute path when your User Library is in a custom location.
+
+Connection defaults are `127.0.0.1:39031`. Optional MCP environment variables `ABLETON_HOST`, `ABLETON_PORT`, and `ABLETON_PASSWORD` must match `WEBSOCKET_HOST`, `WEBSOCKET_PORT`, and `PASSWORD` in the Remote Script's `Config.py`.
+
+New tools include `get_all_tracks`, cue point creation/deletion, and Rack Chain / Drum Pad property reads and writes. Rack returns use `return_chains` (an array). Some write parameters now use string enums: monitoring `IN/AUTO/OFF`, panning `stereo/stereo_split`, launch mode `trigger/gate/toggle/repeat`, and warp mode `beats/tones/texture/repitch/complex/rex/complex_pro`. See the advertised tool schemas for valid values.
+
+On Live 12.2+, arrangement MIDI clips are created directly with the native API, without requiring an empty Session slot. Live 11 and Live 12.0–12.1 use an empty Session slot temporarily, preserve existing clips, and clean up the staging clip. On these older versions, add an empty scene if all slots are occupied. Cue edits reject duplicate positions and recording sessions, and restore playback after errors. Batch note writes still do not create undo snapshots.
+
+## Development checks
+
+- `yarn build`: compile TypeScript.
+- `yarn test:run`: unit tests; no running Live required.
+- `yarn test:smoke`: build and test real MCP stdio startup with Live disconnected.
+- `yarn lint`: lint source and tests.
+- `yarn test:integration`: explicitly connect to Live for the read-only integration tests.
+- `ABLETON_EMPTY_SET_TEST=1 yarn test:live`: run write acceptance in an empty disposable Set (Core Library 505 Core Kit required).
+- `yarn test:reconnect`: check recovery while you restart Live.
+
+Live 12.4.6 acceptance passed; Live 11 remains unverified on hardware. See the [validation record](docs/upgrade-v5.md) for scope and upstream enum-read differences.
+
+See [v5 validation and release checklist](docs/upgrade-v5.md) for remaining Live testing and release steps.

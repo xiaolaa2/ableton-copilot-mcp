@@ -30,7 +30,7 @@ export async function loadDevice(deviceId: string, trackId?: string) {
         const selectedTrack = await songView.get('selected_track', false)
         if (!selectedTrack || selectedTrack.raw.id !== trackId) {
             throw new Error(
-                `Failed to load device: track selection changed before the device could be loaded. ` +
+                'Failed to load device: track selection changed before the device could be loaded. ' +
                     `Expected track "${trackId}" to be selected, but the currently selected track is ` +
                     `"${selectedTrack?.raw.id ?? 'none'}". The device was not loaded.`
             )
