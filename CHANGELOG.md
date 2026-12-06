@@ -2,6 +2,31 @@
 
 All notable changes to this project will be documented in this file.
 
+## [1.0.0](https://github.com/xiaolaa2/ableton-copilot-mcp/compare/v0.9.0...v1.0.0) (2026-12-06)
+
+
+### ⚠ BREAKING CHANGES
+
+* Guarded MIDI tools require expected_rev from get_clip_notes or read_notes_from_clips (Live 11.1+ and bundled Remote Script required). Structural edit tools require expected_project_rev from get_project_state; delete_track, duplicate_track, and delete_device require object IDs instead of indices; load_device requires an explicit track_id; list_resources returns paginated folder-scoped arrays.
+* Requires Node.js 22.16+, Live 11/12 and the matching v5 WebSocket Remote Script. Tool enum inputs use v5 string names.
+
+### Features
+
+* add conditional MIDI v2, project structure guard, and native Live Undo ([f025c5e](https://github.com/xiaolaa2/ableton-copilot-mcp/commit/f025c5e675e52a83cd578ed9a867514e81005d6e))
+* batch clip note read/write ([9ab7bd3](https://github.com/xiaolaa2/ableton-copilot-mcp/commit/9ab7bd3558e1b85baaff8c8e467ba4a25d960deb))
+* batch clip note read/write ([9dbfb9f](https://github.com/xiaolaa2/ableton-copilot-mcp/commit/9dbfb9f0b2df222dd19899bbe67ba737e14a70e8))
+* expose rack chains and Drum Rack pads as MCP tools ([600c44c](https://github.com/xiaolaa2/ableton-copilot-mcp/commit/600c44c360700c78133b805db1d962ded5ba7aca))
+* get_all_tracks and cue point tools ([9d24f33](https://github.com/xiaolaa2/ableton-copilot-mcp/commit/9d24f33ea4887afff886e54f489e676e25e1b5f9))
+* get_track_overview, create_clips_batch, track sends ([fe472c4](https://github.com/xiaolaa2/ableton-copilot-mcp/commit/fe472c490c236665db42e8c705af5911a3d168ff))
+* get_track_overview, create_clips_batch, track sends ([d5e3a6b](https://github.com/xiaolaa2/ableton-copilot-mcp/commit/d5e3a6b1ccad18b70f4670867f075b8687ef11ce))
+* upgrade to ableton-js 5 and harden Live tools ([6fd6ad6](https://github.com/xiaolaa2/ableton-copilot-mcp/commit/6fd6ad69c80d5bb1a290f38b4dba852ec96557ff))
+
+
+### Bug Fixes
+
+* load_device can silently land on the wrong track ([f4d4211](https://github.com/xiaolaa2/ableton-copilot-mcp/commit/f4d42118b930439a6f9d6a0488b47b3798bbdb00))
+* load_device can silently land on the wrong track ([c442b50](https://github.com/xiaolaa2/ableton-copilot-mcp/commit/c442b5034d965cc62a5d115f2ad0a07c47ddcec6))
+
 ## [0.9.0](https://github.com/xiaolaa2/ableton-copilot-mcp/compare/v0.8.0...v0.9.0) (2026-03-14)
 
 
