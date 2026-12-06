@@ -22,7 +22,7 @@ import { CuePoint } from 'ableton-js/ns/cue-point'
 import { Scene } from 'ableton-js/ns/scene'
 import { ClipSlot } from 'ableton-js/ns/clip-slot'
 import { RawBrowserItem, BrowserItem } from 'ableton-js/ns/browser-item'
-import { ErrorTypes } from '../mcp/error-handler.js'
+import { ApiError, ErrorTypes } from '../mcp/error-handler.js'
 import { getAllNotes } from './clip-utils.js'
 import { Note, NoteExtended } from 'ableton-js/util/note'
 import { Application } from 'ableton-js/ns/application'
@@ -53,28 +53,20 @@ export async function modifyObjProps<T extends Namespace<any, any, SP, any>, SP>
     property: Partial<SP>,
     zodSchema: z.ZodObject<z.ZodRawShape, 'strip', z.ZodTypeAny, any, any>
 ) {
-    const promiseArray: Promise<any>[] = []
-
-    const schema = zodSchema.shape
-
-    for (const key of Object.keys(property)) {
-        const typedKey = key as keyof typeof property
-        if (!Object.keys(schema).includes(typedKey as string)) {
-            continue
-        }
-        const value = property[typedKey]
-
-        if (value !== undefined) {
-            promiseArray.push(obj.set(typedKey, value))
-        }
+    const properties = Object.fromEntries(Object.entries(property as object)
+        .filter(([key, value]) => key in zodSchema.shape && value !== undefined))
+    if (!Object.keys(properties).length) return
+    // One synchronous Remote Script command per object, including nested track mixer values.
+    // The script excludes view/transport properties from undo grouping.
+    let result
+    try { result = await obj.sendCommand('copilot_set_properties', { properties }) }
+    catch (error) {
+        throw new ApiError('PROPERTY_WRITE_UNCERTAIN', `Property write reply failed: ${String(error)}`, 409, {
+            applied: 'unknown', action: 'Read current values before any retry; some changes may already have applied.',
+        })
     }
-    const results = await Promise.allSettled(promiseArray)
-    const failures = results.filter((result): result is PromiseRejectedResult => result.status === 'rejected')
-    if (failures.length) {
-        throw new AggregateError(failures.map(result => result.reason),
-            `Failed to update ${failures.length} propert${failures.length === 1 ? 'y' : 'ies'}: ${failures.map(result => String(result.reason)).join('; ')}`)
-    }
-    return results
+    if (result && result.status !== 'ok') throw new ApiError(result.code, result.message, 409, result)
+    return result
 }
 
 export async function getObjProps<
@@ -117,6 +109,15 @@ export async function getObjProps<
         logger.warn(`Failed to get ${errorCount} properties: ${Object.keys(errors).join(', ')}`)
     }
 
+    if (errorCount === propertyKeys.length && errorCount) {
+        throw new ApiError('PROPERTY_READ_FAILED', 'Could not read any requested properties; the object may have been deleted or recreated.', 409, {
+            errors, action: 'Reread the parent object list for fresh IDs and retry the read.',
+        })
+    }
+    if (errorCount) {
+        result.read_status = 'partial'
+        result.errors = errors
+    }
     return result as z.infer<S>
 }
 
@@ -128,31 +129,18 @@ export function modifyTrackProp(track: Track, property: z.infer<typeof TrackSett
 }
 
 export async function batchModifyTrackProp(tracks: { track_id: string, property: z.infer<typeof TrackSettableProp> }[]) {
-    const promises = tracks.map(async ({ track_id, property }) => {
-        const raw_track = getRawTrackById(track_id)
-        const track = new Track(ableton, raw_track)
-        const { mixer_device, ...restProperty } = property
-        await modifyTrackProp(track, restProperty)
-        if (mixer_device) {
-            for (const key of Object.keys(mixer_device)) {
-                const typedKey = key as keyof typeof mixer_device
-                const value = mixer_device[typedKey]
-                if (value === undefined || value === null) {
-                    continue
-                }
-                const mixerDevice = await track.get('mixer_device')
-                const parameter = await mixerDevice.get(typedKey) as DeviceParameter | null
-                if (parameter !== undefined && parameter !== null) {
-                    if (parameter instanceof DeviceParameter) {
-                        await modifyDeviceParameterVal(parameter, value)
-                    } else {
-                        await mixerDevice.set(typedKey, value)
-                    }
-                }
-            }
+    const results = await Promise.all(tracks.map(async ({ track_id, property }) => {
+        try {
+            await modifyTrackProp(new Track(ableton, getRawTrackById(track_id)), property)
+            return { track_id, status: 'ok' as const }
+        } catch (error) {
+            return { track_id,
+                status: error instanceof ApiError && error.details?.status === 'partial' ? 'partial' : 'error',
+                ...(error instanceof ApiError ? error.toResponse() : { code: 'PROPERTY_WRITE_UNCERTAIN', message: String(error), details: { applied: 'unknown' } }) }
         }
-    })
-    await Promise.all(promises)
+    }))
+    const status = results.every(r => r.status === 'ok') ? 'ok' : results.some(r => r.status === 'ok' || r.status === 'partial') ? 'partial' : 'error'
+    return { status, results }
 }
 
 export async function getTrackProps(
@@ -236,7 +224,7 @@ export async function getSongViewProps(
     const props = await getObjProps(song.view, scheme)
 
     if (scheme.detail_clip && (props.detail_clip === null || props.detail_clip === undefined)) {
-        throw new Error('please open piano roll')
+        throw ErrorTypes.ABLETON_ERROR('No clip is currently selected in Detail View (Piano Roll). Select a clip in Ableton Live first.')
     }
 
     for (const key of Object.keys(props)) {
@@ -258,9 +246,15 @@ export async function getSongViewProps(
 }
 
 export async function getDeviceParamterProps(parameter: DeviceParameter) {
-    const props = await getObjProps(parameter, DeviceParameterGettableProperties)
+    // Live rejects value_items on continuous parameters; this is expected, not a read failure.
+    const isQuantized = await parameter.get('is_quantized')
+    const fields = Object.fromEntries(Object.keys(DeviceParameterGettableProperties.shape)
+        .filter(key => key !== 'is_quantized' && (key !== 'value_items' || isQuantized))
+        .map(key => [key, true]))
+    const props = await getObjProps(parameter, fields)
     return {
         ...props,
+        is_quantized: isQuantized,
         id: parameter.raw.id
     }
 }
@@ -423,7 +417,7 @@ export async function modifyDeviceParameterVal(parameter: DeviceParameter, value
     if (value > max || value < min) {
         throw new Error(`parameter ${name} value ${value} is out of range (min: ${min}, max: ${max})`)
     }
-    await parameter.set('value', value)
+    await modifyObjProps(parameter, { value }, z.object({ value: z.number().finite() }))
 }
 
 export async function getMixerDeviceProps(device: MixerDevice) {

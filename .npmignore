@@ -1,14 +1,21 @@
 # Source
 src/
 
+# CI & container configs
+.github/
+Dockerfile
+smithery.yaml
+
 # Development files
 .gitignore
 .eslintrc
 .eslintignore
 eslint.config.js
 
-# TypeScript configuration
+# TypeScript & test configs
 tsconfig.json
+vitest.config.ts
+vitest.integration.config.ts
 
 # Tests
 tests/
@@ -32,15 +39,17 @@ coverage/
 # Dependencies
 node_modules/
 
-# Lock files
+# Lock & package manager files
 pnpm-lock.yaml
 package-lock.json
 yarn.lock
+.yarn/
+.yarnrc.yml
 
 # Misc
 .DS_Store
 Thumbs.db
 
-.yarn
-
-tests/
+# Python Remote Script cache
+__pycache__/
+*.pyc

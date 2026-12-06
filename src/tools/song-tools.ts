@@ -1,7 +1,7 @@
 import { z } from 'zod'
 import { tool } from '../mcp/decorators/tool.js'
 import { commomProp, SongGettableProps, SongSettableProp, SongViewGettableProps, SongViewSettableProp, TrackType, ZodTrackType } from '../types/zod-types.js'
-import { Track } from 'ableton-js/ns/track'
+import { editProject, readProjectState } from '../utils/project-state.js'
 import { Result } from '../utils/common.js'
 import { getSongProperties, getSongViewProps, modifySongProp, modifySongViewProp } from '../utils/obj-utils.js'
 import { ableton } from '../ableton.js'
@@ -90,59 +90,38 @@ for a single track with an unusual name/state and take the whole list down with 
         description: 'create track and return raw track',
         paramsSchema: {
             type: ZodTrackType,
-            index: z.number().optional().default(0).describe('[int] index of track default 0, range [0, track count]'),
+            index: z.number().int().nonnegative().optional().default(0).describe('[int] index of track default 0, range [0, track count]'),
         }
     })
-    async createTrack({ type, index = 0 }: { type: TrackType, index?: number }) {
-        let track: Track
-        switch (type) {
-            case TrackType.midi:
-                track = await ableton.song.createMidiTrack(index)
-                break
-            case TrackType.audio:
-                track = await ableton.song.createAudioTrack(index)
-                break
-            case TrackType.return:
-                track = await ableton.song.createReturnTrack()
-                break
-        }
-        return track.raw
+    async createTrack(args: { type: TrackType, index?: number, expected_project_rev: string }) {
+        return editProject('create_track', args)
     }
 
     @tool({
         name: 'delete_track',
-        description: 'delete track by index',
-        paramsSchema: {
-            index: z.number().describe('[int] index of track'),
-            type: ZodTrackType,
-        }
+        description: 'Delete a track by its current track_id. Resolves and validates ownership in Live; never deletes by a stale index.',
+        paramsSchema: { track_id: z.string() }
     })
-    async deleteTrack({ index, type }: { index: number, type: TrackType }) {
-
-        switch (type) {
-            case TrackType.midi:
-            case TrackType.audio:
-                await ableton.song.deleteTrack(index)
-                break
-            case TrackType.return:
-                await ableton.song.deleteReturnTrack(index)
-                break
-            default:
-                throw new Error('Invalid track type')
-        }
-        return Result.ok()
+    async deleteTrack(args: { track_id: string, expected_project_rev: string }) {
+        return editProject('delete_track', args)
     }
 
     @tool({
         name: 'duplicate_track',
-        description: 'duplicate midi or audio track by index',
-        paramsSchema: {
-            index: z.number().describe('[int] index of track'),
-        }
+        description: 'Duplicate a regular track by its current track_id; returns the new track.',
+        paramsSchema: { track_id: z.string() }
     })
-    async duplicateTrack({ index }: { index: number }) {
-        await ableton.song.duplicateTrack(index)
-        return Result.ok()
+    async duplicateTrack(args: { track_id: string, expected_project_rev: string }) {
+        return editProject('duplicate_track', args)
+    }
+
+    @tool({
+        name: 'get_project_state',
+        description: 'Read a short project structure revision for track/device/clip creation, duplication, deletion and device loading. No notes or full object snapshots are returned. Refresh after a structure conflict and replan.',
+        paramsSchema: {}
+    })
+    async getProjectState() {
+        return readProjectState()
     }
 
     @tool({

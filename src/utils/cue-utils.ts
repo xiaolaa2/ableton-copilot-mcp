@@ -22,7 +22,18 @@ async function withStoppedTransport<T>(song: Song, operation: () => Promise<T>):
             errors.push(error)
         } finally {
             if (originalTime !== undefined) {
-                try { await song.set('current_song_time', originalTime) } catch (error) { errors.push(error) }
+                try {
+                    let restoreTime = originalTime
+                    try {
+                        const songLength = await song.get('song_length', false)
+                        if (Number.isFinite(songLength) && songLength >= 0 && restoreTime > songLength) {
+                            restoreTime = songLength
+                        }
+                    } catch {
+                        // Ignore song_length read errors and attempt direct restoration
+                    }
+                    await song.set('current_song_time', restoreTime)
+                } catch (error) { errors.push(error) }
             }
             if (wasPlaying) {
                 try { await song.continuePlaying() } catch (error) { errors.push(error) }
@@ -36,6 +47,14 @@ async function withStoppedTransport<T>(song: Song, operation: () => Promise<T>):
 export async function createCuePoint(song: Song, time: number, rename?: (cue: CuePoint) => Promise<void>) {
     if (!Number.isFinite(time) || time < 0) throw new Error('Cue time must be non-negative (in beats)')
     return withStoppedTransport(song, async () => {
+        try {
+            const songLength = await song.get('song_length', false)
+            if (Number.isFinite(songLength) && time > songLength) {
+                throw new Error(`Cue time ${time} exceeds current song_length (${songLength}); create clips at or past ${time} first`)
+            }
+        } catch (error) {
+            if (error instanceof Error && error.message.includes('exceeds current song_length')) throw error
+        }
         const before = await song.get('cue_points', false)
         if (before.some(cue => sameTime(cue.raw.time, time))) {
             throw new Error(`A cue point already exists at time ${time}; it was preserved`)

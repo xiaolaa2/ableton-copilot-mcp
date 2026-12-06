@@ -3,6 +3,8 @@ import type { Track } from 'ableton-js/ns/track'
 import type { Application } from 'ableton-js/ns/application'
 import { createArrangementMidiClip as createClip } from '../../src/utils/track-utils.js'
 
+vi.mock('../../src/ableton.js', () => ({ ableton: {} }))
+
 const getVersion = vi.fn()
 const application = { get: getVersion } as unknown as Pick<Application, 'get'>
 const createArrangementMidiClip = (track: Track, length: number, time: number) => createClip(track, length, time, application)
@@ -21,6 +23,7 @@ function makeTrack(occupied = false) {
     }
     const track = {
         raw: { id: 'track-1' },
+        sendCommand: vi.fn(async (_name: string, args: any) => ({ id: `arrangement-${args.start_time}`, length: args.length, time: args.start_time })),
         get: vi.fn(async () => [slot]),
         createMidiClip: vi.fn(async (time: number, length: number) => ({ raw: { id: `native-${time}`, length, time } })),
         duplicateClipToArrangement: vi.fn(async (source: any, time: number) => ({ raw: { id: `arrangement-${time}`, length: source.length, time } })),
@@ -76,42 +79,12 @@ describe('safe arrangement clip creation', () => {
         ])
     })
 
-    it('preserves occupied slots and asks for an empty scene', async () => {
-        const { track, slot, current } = makeTrack(true)
+    it('propagates remote staging failures and releases the track lock', async () => {
+        const { track, mock } = makeTrack()
+        mock.sendCommand.mockRejectedValueOnce(new Error('No empty Session clip slot'))
         await expect(createArrangementMidiClip(track, 4, 0)).rejects.toThrow('No empty Session clip slot')
-        expect(current()?.raw.id).toBe('original')
-        expect(slot.deleteClip).not.toHaveBeenCalled()
-        expect(slot.createClip).not.toHaveBeenCalled()
-    })
-
-    it('serializes same-track requests, preserving each requested length and position', async () => {
-        const { track, slot, current } = makeTrack()
-        const result = await Promise.all([createArrangementMidiClip(track, 4, 0), createArrangementMidiClip(track, 8, 16)])
-        expect(result.map(clip => clip.raw)).toEqual([
-            { id: 'arrangement-0', length: 4, time: 0 },
-            { id: 'arrangement-16', length: 8, time: 16 },
-        ])
-        expect(slot.deleteClip).toHaveBeenCalledTimes(2)
-        expect(current()).toBeNull()
-    })
-
-    it('removes only its own temporary clip when duplication fails and releases the lock', async () => {
-        const { track, mock, current } = makeTrack()
-        mock.duplicateClipToArrangement.mockRejectedValueOnce(new Error('Live rejected duplication'))
-        await expect(createArrangementMidiClip(track, 4, 0)).rejects.toThrow('Live rejected duplication')
-        expect(current()).toBeNull()
         await expect(createArrangementMidiClip(track, 8, 16)).resolves.toHaveProperty('raw.id', 'arrangement-16')
-    })
-
-    it('does not delete a clip the user put in the staging slot', async () => {
-        const { track, mock, slot, replace, current } = makeTrack()
-        mock.duplicateClipToArrangement.mockImplementationOnce(async () => {
-            replace('user-clip')
-            return { raw: { id: 'arrangement', length: 4, time: 0 } }
-        })
-        await createArrangementMidiClip(track, 4, 0)
-        expect(current()?.raw.id).toBe('user-clip')
-        expect(slot.deleteClip).not.toHaveBeenCalled()
+        expect(mock.sendCommand).toHaveBeenLastCalledWith('copilot_create_arrangement_midi_clip', { start_time: 16, length: 8 })
     })
 
     it('rejects invalid ranges before touching Live', async () => {

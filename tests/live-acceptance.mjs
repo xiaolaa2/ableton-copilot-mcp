@@ -18,6 +18,8 @@ const ownedCues = new Set()
 const passed = []
 let initialTime
 async function call(name, args = {}, expectError = false) {
+    const structural = new Set(['create_track', 'delete_track', 'duplicate_track', 'load_device', 'delete_device', 'create_midi_clip', 'create_clips_batch', 'create_audio_clip', 'duplicate_clip_to_track'])
+    if (structural.has(name) && !args.expected_project_rev) args = { ...args, expected_project_rev: (await call('get_project_state', {})).rev }
     const response = await client.callTool({ name, arguments: args })
     const result = JSON.parse(response.content[0].text)
     if (expectError) { assert.equal(response.isError, true, `${name}: expected error`); return result }
@@ -61,7 +63,7 @@ try {
     const preserved = await slots[0].get('clip', false)
     await preserved.set('name', 'Preserve this Session clip')
     const batch = await call('create_clips_batch', { clips: [{ track_id: raw.id, length: 4, time: 0 }, { track_id: raw.id, length: 8, time: 8 }] })
-    assert(batch.every(r => r.status === 'ok'), JSON.stringify(batch))
+    assert(batch.results.every(r => r.status === 'ok'), JSON.stringify(batch))
     const clips = await track.get('arrangement_clips', false)
     assert.deepEqual(clips.map(c => [c.raw.start_time, c.raw.end_time]).sort((a,b) => a[0]-b[0]), [[0,4],[8,16]])
     assert.equal((await slots[0].get('clip', false)).raw.id, preserved.raw.id)
@@ -80,21 +82,53 @@ try {
     pass(nativeMidiCreation ? 'native creation succeeds with full Session slots and preserves every Session clip' : 'full Session slots reject legacy creation without deleting clips')
     const clip_id = clips[0].raw.id
     const note = { pitch: 60, time: 0, duration: 1, velocity: 100, muted: false }
-    await call('add_notes_to_clip', { clip_id, notes: [note] })
-    const readNotes = () => call('get_clip_notes', { clip_id, from_pitch: 0, pitch_span: 128, from_time: 0, time_span: 32 })
-    let notes = await readNotes()
-    assert.equal(notes.length, 1)
-    await call('modify_clip_notes', { clip_id, notes: [{ note_id: notes[0].id, velocity: 77 }] })
-    assert.equal((await readNotes())[0].v, 77)
-    const replaced = await call('replace_clip_notes', { clip_id, notes: [{ ...note, pitch: 64 }] })
-    assert.equal((await readNotes())[0].p, 64)
-    await call('rollback_by_history_id', { history_id: replaced.history_id })
-    notes = await readNotes()
-    assert.equal(notes[0].p, 60)
-    assert.equal(notes[0].v, 77)
-    await call('set_clips_property', { clips: [{ clip_id: preserved.raw.id, property: { launch_mode: 'trigger' } }] })
+    const readNotes = () => call('get_clip_notes', { clip_id })
+    let state = await readNotes()
+    await call('add_notes_to_clip', { clip_id, expected_rev: state.rev, notes: [note] })
+    state = await readNotes()
+    assert.equal(state.notes.length, 1)
+    await call('modify_clip_notes', { clip_id, expected_rev: state.rev, notes: [{ note_id: state.notes[0].id, velocity: 77 }] })
+    state = await readNotes()
+    assert.equal(state.notes[0].v, 77)
+    const replaced = await call('replace_clip_notes', { clip_id, expected_rev: state.rev, notes: [{ ...note, pitch: 64 }] })
+    state = await readNotes()
+    assert.equal(state.notes[0].p, 64)
+    await call('rollback_by_history_id', { history_id: replaced.history_id, expected_rev: state.rev })
+    state = await readNotes()
+    assert.equal(state.notes[0].p, 60)
+    assert.equal(state.notes[0].v, 77)
+
+    // This second client changes the clip independently, like an edit in Live's UI.
+    const stale = state.rev
+    await clips[0].applyNoteModifications([{ note_id: state.notes[0].id, pitch: 62 }])
+    const conflict = await call('modify_clip_notes', { clip_id, expected_rev: stale, notes: [{ note_id: state.notes[0].id, velocity: 99 }] }, true)
+    assert.equal(conflict.code, 'MIDI_STATE_CONFLICT')
+    assert.equal(conflict.details.applied, false)
+    state = await readNotes()
+    assert.equal(state.notes[0].p, 62)
+    assert.equal(state.notes[0].v, 77, 'Rejected write must not change velocity')
+    const rollbackConflict = await call('rollback_by_history_id', { history_id: replaced.history_id, expected_rev: stale }, true)
+    assert(['MIDI_STATE_CONFLICT', 'MIDI_STATE_EXPIRED'].includes(rollbackConflict.code))
+    const partial = await call('get_clip_notes', { clip_id, from_pitch: 0, pitch_span: 128, from_time: 0, time_span: 4 })
+    const partialReplace = await call('replace_clip_notes', { clip_id, expected_rev: partial.rev, notes: [] }, true)
+    assert.equal(partialReplace.code, 'MIDI_FULL_READ_REQUIRED')
+    // Separate clips in a batch must have independent success/conflict outcomes.
+    const secondId = clips[1].raw.id
+    const second = await call('get_clip_notes', { clip_id: secondId })
+    state = await readNotes()
+    await clips[0].applyNoteModifications([{ note_id: state.notes[0].id, velocity: 75 }])
+    const written = await call('write_notes_to_clips', { writes: [
+        { clip_id, expected_rev: state.rev, notes: [note] },
+        { clip_id: secondId, expected_rev: second.rev, notes: [note] },
+    ] })
+    assert.equal(written[0].code, 'MIDI_STATE_CONFLICT')
+    assert.equal(written[1].status, 'ok')
+    assert.equal((await readNotes()).notes.length, 1)
+    const preservedState = await call('get_clip_notes', { clip_id: preserved.raw.id })
+    const propertyResult = await call('set_clips_property', { clips: [{ clip_id: preserved.raw.id, expected_rev: preservedState.rev, property: { launch_mode: 'trigger' } }] })
+    assert.equal(propertyResult[0].status, 'ok')
     assert(['trigger', '0'].includes(await preserved.get('launch_mode')))
-    pass('MIDI add/read/modify/replace and snapshot rollback; monitoring/launch enums')
+    pass('versioned MIDI add/modify/replace/rollback; external edit conflict; partial-read rejection; independent batch outcomes')
     await live.song.set('current_song_time', 2)
     for (const playing of [false, true]) {
         if (playing) await live.song.continuePlaying()

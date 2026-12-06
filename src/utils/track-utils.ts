@@ -1,3 +1,5 @@
+import { Clip } from 'ableton-js/ns/clip'
+import { ableton } from '../ableton.js'
 import type { Track } from 'ableton-js/ns/track'
 import type { Application } from 'ableton-js/ns/application'
 import { withOperationLock } from './operation-lock.js'
@@ -17,33 +19,7 @@ export async function createArrangementMidiClip(track: Track, length: number, ti
             return track.createMidiClip(time, length)
         }
 
-        const slots = await track.get('clip_slots', false)
-        for (const slot of slots) {
-            if (await slot.get('has_clip', false)) continue
-
-            await slot.createClip(length)
-            const temporaryClip = await slot.get('clip', false)
-            if (!temporaryClip) throw new Error('Could not read the temporary MIDI clip')
-
-            let result: Awaited<ReturnType<Track['duplicateClipToArrangement']>> | undefined
-            const errors: unknown[] = []
-            try {
-                result = await track.duplicateClipToArrangement(temporaryClip, time)
-            } catch (error) {
-                errors.push(error)
-            }
-            try {
-                // A user may have replaced the staging clip while the request was running.
-                const currentClip = await slot.get('clip', false)
-                if (currentClip?.raw.id === temporaryClip.raw.id) await slot.deleteClip()
-            } catch (error) {
-                errors.push(error)
-            }
-            if (errors.length) {
-                throw new AggregateError(errors, `MIDI clip creation or staging cleanup failed: ${errors.map(String).join('; ')}`)
-            }
-            return result!
-        }
-        throw new Error('No empty Session clip slot available. Add an empty scene and try again; existing clips were preserved.')
+        const raw = await track.sendCommand('copilot_create_arrangement_midi_clip', { start_time: time, length })
+        return new Clip(ableton, raw)
     })
 }

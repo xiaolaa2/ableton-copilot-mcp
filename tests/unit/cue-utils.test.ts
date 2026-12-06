@@ -3,13 +3,14 @@ import type { Song } from 'ableton-js/ns/song'
 import { createCuePoint, deleteCuePoint } from '../../src/utils/cue-utils.js'
 
 function makeSong() {
-    const state = { playing: true, time: 10, recording: false, failReadTime: false, failRestoreTime: false }
+    const state = { playing: true, time: 10, songLength: 64, recording: false, failReadTime: false, failRestoreTime: false }
     let sequence = 0
     const cues: { raw: { id: string, time: number, name: string } }[] = []
     const mock = {
         get: vi.fn(async (key: string) => {
             if (key === 'is_playing') return state.playing
             if (key === 'record_mode') return state.recording
+            if (key === 'song_length') return state.songLength
             if (key === 'current_song_time') {
                 if (state.failReadTime) throw new Error('time read failed')
                 return state.time
@@ -20,6 +21,7 @@ function makeSong() {
         set: vi.fn(async (key: string, value: any) => {
             if (key === 'is_playing') state.playing = value
             if (key === 'current_song_time') {
+                if (value > state.songLength) throw new Error('Cannot set the Songtime behind the Songlength')
                 if (value === 10 && state.failRestoreTime) throw new Error('time restoration failed')
                 state.time = value
             }
@@ -85,5 +87,14 @@ describe('cue points and transport restoration', () => {
         await expect(createCuePoint(song, 4, async () => { throw new Error('name unavailable') })).rejects.toThrow('was created')
         expect(cues).toHaveLength(1)
         expect(state).toMatchObject({ playing: true, time: 10 })
+    })
+
+    it('clamps playhead restoration to song_length and rejects cue times beyond song_length', async () => {
+        const { song, state } = makeSong()
+        state.time = 80
+        state.songLength = 32
+        await createCuePoint(song, 0)
+        expect(state).toMatchObject({ playing: true, time: 32 })
+        await expect(createCuePoint(song, 48)).rejects.toThrow('exceeds current song_length')
     })
 })

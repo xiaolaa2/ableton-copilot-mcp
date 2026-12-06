@@ -1,19 +1,20 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { Track } from 'ableton-js/ns/track'
 
-const { client } = vi.hoisted(() => ({ client: { getProp: vi.fn(), setProp: vi.fn() } }))
+const { client } = vi.hoisted(() => ({ client: { getProp: vi.fn(), sendCommand: vi.fn(), setProp: vi.fn() } }))
 vi.mock('../../src/main.js', () => ({ logger: { info: vi.fn(), warn: vi.fn(), error: vi.fn(), debug: vi.fn() } }))
 vi.mock('../../src/ableton.js', () => ({ ableton: client }))
 
-import { getChainById, getChainProps, getDrumPadById, getDrumPadProps, getDeviceById, getDeviceProps,
-    getTrackProps, modifyChainProp, modifyDrumPadProp } from '../../src/utils/obj-utils.js'
-import { ClipSettableProp, TrackSettableProp, DeviceGettableProperties } from '../../src/types/zod-types.js'
+import { getAppProperties, getChainById, getChainProps, getDrumPadById, getDrumPadProps, getDeviceById, getDeviceProps,
+    getSongViewProps, getTrackProps, modifyChainProp, modifyDrumPadProp } from '../../src/utils/obj-utils.js'
+import { ApplicationGettableProps, ClipSettableProp, TrackSettableProp, DeviceGettableProperties } from '../../src/types/zod-types.js'
 
 const rawChain = { id: 'chain', name: 'Kick', color: 0, mute: false, solo: false }
 const rawPad = { id: 'pad', name: 'C1', note: 36, mute: false, solo: false }
 const rawRack = { id: 'rack', name: 'Drums', type: 'instrument' as const, class_name: 'DrumGroupDevice' }
 
 beforeEach(() => {
+    client.sendCommand.mockReset()
     client.getProp.mockReset()
     client.setProp.mockReset().mockResolvedValue(null)
 })
@@ -55,7 +56,7 @@ describe('ableton-js v5 object adapters', () => {
     })
 
     it('propagates failed chain and pad writes', async () => {
-        client.setProp.mockRejectedValue(new Error('device is unavailable'))
+        client.sendCommand.mockRejectedValue(new Error('device is unavailable'))
         await expect(modifyChainProp(getChainById('chain'), { mute: true })).rejects.toThrow('device is unavailable')
         await expect(modifyDrumPadProp(getDrumPadById('pad'), { solo: true })).rejects.toThrow('device is unavailable')
     })
@@ -65,5 +66,15 @@ describe('ableton-js v5 object adapters', () => {
         expect(ClipSettableProp.parse({ warp_mode: 'beats', launch_mode: 'trigger', launch_quantization: 'q_eighth' })).toBeDefined()
         expect(() => TrackSettableProp.parse({ current_monitoring_state: 1 })).toThrow()
         expect(() => ClipSettableProp.parse({ warp_mode: 0 })).toThrow()
+    })
+
+    it('reads all application properties when ApplicationGettableProps schema is supplied and classifies missing detail_clip as ABLETON_ERROR', async () => {
+        const appFake = { get: vi.fn(async (k: string) => k === 'version' ? '12.4.16' : 0) }
+        const allApp = await getAppProperties(appFake as any, ApplicationGettableProps)
+        expect(allApp.version).toBe('12.4.16')
+        expect(Object.keys(allApp).length).toBeGreaterThan(3)
+
+        const songFake = { view: { get: vi.fn(async () => null) } }
+        await expect(getSongViewProps(songFake as any, { detail_clip: true })).rejects.toMatchObject({ code: 'ABLETON_ERROR' })
     })
 })

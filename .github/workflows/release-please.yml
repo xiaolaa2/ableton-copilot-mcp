@@ -39,6 +39,14 @@ jobs:
       - name: Unit tests
         run: yarn test:run
 
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Remote Script tests
+        run: python3 -m unittest discover -s tests/python -v
+
       - name: MCP smoke test
         run: node tests/smoke.mjs
 

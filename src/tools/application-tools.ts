@@ -13,7 +13,8 @@ class ApplicationTools {
         paramsSchema: ApplicationGettableProps.shape
     })
     async getApplicationInfo(properties: z.infer<typeof ApplicationGettableProps>) {
-        const result = await getAppProperties(ableton.application, properties)
+        const hasExplicit = Object.values(properties ?? {}).some(value => value === true)
+        const result = await getAppProperties(ableton.application, hasExplicit ? properties : ApplicationGettableProps)
         return Result.data(result)
     }
 }

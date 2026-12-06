@@ -23,7 +23,7 @@ class DeviceTools {
 
     @tool({
         name: 'modify_device_parameter_value',
-        description: 'set device parameter value, only support built-in Live devices',
+        description: 'Set a parameter exposed by Live, for built-in or third-party devices. Plugin controls not exposed in Live parameters are unavailable.',
         paramsSchema: {
             parameter_id: z.string().describe('parameter id, get from get_device_properties'),
             value: z.number(),
@@ -53,7 +53,7 @@ call). To get specific properties, set the corresponding property name to true i
 
     @tool({
         name: 'set_chain_property',
-        description: 'Set mute/solo on a chain inside a rack device. Get chain_id from get_chain_properties/get_device_properties.',
+        description: 'Set mute/solo on a chain inside a rack device. Mute supports Live Undo; solo does not (reported in undo_excluded). Get chain_id from get_chain_properties/get_device_properties.',
         paramsSchema: {
             chain_id: z.string(),
             property: ChainSettableProp,
@@ -83,7 +83,7 @@ corresponding property name to true in the properties parameter.`,
 
     @tool({
         name: 'set_drum_pad_property',
-        description: 'Set mute/solo on a drum pad inside a Drum Rack device. Get drum_pad_id from get_drum_pad_properties/get_device_properties.',
+        description: 'Set mute/solo on a drum pad inside a Drum Rack device. Mute supports Live Undo; solo does not (reported in undo_excluded). Get drum_pad_id from get_drum_pad_properties/get_device_properties.',
         paramsSchema: {
             drum_pad_id: z.string(),
             property: DrumPadSettableProp,
