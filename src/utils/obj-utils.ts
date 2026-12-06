@@ -1,5 +1,6 @@
 import { RawTrack, Track } from 'ableton-js/ns/track'
 import {
+    ChainGettableProperties, ChainSettableProp, DrumPadGettableProperties, DrumPadSettableProp,
     ClipGettableProp,
     ClipSettableProp, ClipSlotGettableProperties, DeviceGettableProperties, DeviceParameterGettableProperties, MixerDeviceGettableProp, SceneGettableProperties,
     SongSettableProp, SongViewGettableProps, SongViewSettableProp, TrackGettableProps, TrackSettableProp
@@ -10,14 +11,18 @@ import { Song } from 'ableton-js/ns/song'
 import { ableton } from '../ableton.js'
 import { Namespace } from 'ableton-js/ns/index'
 import { DeviceParameter, RawDeviceParameter } from 'ableton-js/ns/device-parameter'
-import { Device, DeviceType, RawDevice } from 'ableton-js/ns/device'
+import { Device, RawDevice } from 'ableton-js/ns/device'
+import { Chain, RawChain } from 'ableton-js/ns/chain'
+import { DrumPad, RawDrumPad } from 'ableton-js/ns/drum-pad'
+import { DrumChain } from 'ableton-js/ns/drum-chain'
 import { MixerDevice } from 'ableton-js/ns/mixer-device'
+import { ChainMixerDevice } from 'ableton-js/ns/chain-mixer-device'
 import { logger } from '../main.js'
 import { CuePoint } from 'ableton-js/ns/cue-point'
 import { Scene } from 'ableton-js/ns/scene'
 import { ClipSlot } from 'ableton-js/ns/clip-slot'
 import { RawBrowserItem, BrowserItem } from 'ableton-js/ns/browser-item'
-import { ErrorTypes } from '../mcp/error-handler.js'
+import { ApiError, ErrorTypes } from '../mcp/error-handler.js'
 import { getAllNotes } from './clip-utils.js'
 import { Note, NoteExtended } from 'ableton-js/util/note'
 import { Application } from 'ableton-js/ns/application'
@@ -43,27 +48,25 @@ function abbreviateNoteFields(note: Record<string, any>): Record<string, any> {
     return result
 }
 
-export function modifyObjProps<T extends Namespace<any, any, SP, any>, SP>(
+export async function modifyObjProps<T extends Namespace<any, any, SP, any>, SP>(
     obj: T,
     property: Partial<SP>,
     zodSchema: z.ZodObject<z.ZodRawShape, 'strip', z.ZodTypeAny, any, any>
 ) {
-    const promiseArray: Promise<any>[] = []
-
-    const schema = zodSchema.shape
-
-    for (const key of Object.keys(property)) {
-        const typedKey = key as keyof typeof property
-        if (!Object.keys(schema).includes(typedKey as string)) {
-            continue
-        }
-        const value = property[typedKey]
-
-        if (value !== undefined) {
-            promiseArray.push(obj.set(typedKey, value))
-        }
+    const properties = Object.fromEntries(Object.entries(property as object)
+        .filter(([key, value]) => key in zodSchema.shape && value !== undefined))
+    if (!Object.keys(properties).length) return
+    // One synchronous Remote Script command per object, including nested track mixer values.
+    // The script excludes view/transport properties from undo grouping.
+    let result
+    try { result = await obj.sendCommand('copilot_set_properties', { properties }) }
+    catch (error) {
+        throw new ApiError('PROPERTY_WRITE_UNCERTAIN', `Property write reply failed: ${String(error)}`, 409, {
+            applied: 'unknown', action: 'Read current values before any retry; some changes may already have applied.',
+        })
     }
-    return Promise.allSettled(promiseArray)
+    if (result && result.status !== 'ok') throw new ApiError(result.code, result.message, 409, result)
+    return result
 }
 
 export async function getObjProps<
@@ -106,6 +109,15 @@ export async function getObjProps<
         logger.warn(`Failed to get ${errorCount} properties: ${Object.keys(errors).join(', ')}`)
     }
 
+    if (errorCount === propertyKeys.length && errorCount) {
+        throw new ApiError('PROPERTY_READ_FAILED', 'Could not read any requested properties; the object may have been deleted or recreated.', 409, {
+            errors, action: 'Reread the parent object list for fresh IDs and retry the read.',
+        })
+    }
+    if (errorCount) {
+        result.read_status = 'partial'
+        result.errors = errors
+    }
     return result as z.infer<S>
 }
 
@@ -117,31 +129,18 @@ export function modifyTrackProp(track: Track, property: z.infer<typeof TrackSett
 }
 
 export async function batchModifyTrackProp(tracks: { track_id: string, property: z.infer<typeof TrackSettableProp> }[]) {
-    const promises = tracks.map(async ({ track_id, property }) => {
-        const raw_track = getRawTrackById(track_id)
-        const track = new Track(ableton, raw_track)
-        const { mixer_device, ...restProperty } = property
-        await modifyTrackProp(track, restProperty)
-        if (mixer_device) {
-            for (const key of Object.keys(mixer_device)) {
-                const typedKey = key as keyof typeof mixer_device
-                const value = mixer_device[typedKey]
-                if (value === undefined || value === null) {
-                    continue
-                }
-                const mixerDevice = await track.get('mixer_device')
-                const parameter = await mixerDevice.get(typedKey) as DeviceParameter | null
-                if (parameter !== undefined && parameter !== null) {
-                    if (parameter instanceof DeviceParameter) {
-                        await modifyDeviceParameterVal(parameter, value)
-                    } else {
-                        mixerDevice.set(typedKey, value)
-                    }
-                }
-            }
+    const results = await Promise.all(tracks.map(async ({ track_id, property }) => {
+        try {
+            await modifyTrackProp(new Track(ableton, getRawTrackById(track_id)), property)
+            return { track_id, status: 'ok' as const }
+        } catch (error) {
+            return { track_id,
+                status: error instanceof ApiError && error.details?.status === 'partial' ? 'partial' : 'error',
+                ...(error instanceof ApiError ? error.toResponse() : { code: 'PROPERTY_WRITE_UNCERTAIN', message: String(error), details: { applied: 'unknown' } }) }
         }
-    })
-    await Promise.all(promises)
+    }))
+    const status = results.every(r => r.status === 'ok') ? 'ok' : results.some(r => r.status === 'ok' || r.status === 'partial') ? 'partial' : 'error'
+    return { status, results }
 }
 
 export async function getTrackProps(
@@ -153,7 +152,7 @@ export async function getTrackProps(
         const typedKey = key as keyof typeof props
         const value = props[typedKey]
         if (Array.isArray(value) && value.length > 0) {
-            if (value[0] instanceof Device) {
+            if (key === 'devices') {
                 props[typedKey] = (value as Device[]).map(device => device.raw)
             } else if (value[0] instanceof Clip) {
                 props[typedKey] = value.map(clip => clip.raw)
@@ -184,17 +183,11 @@ export async function getClipProps(
     clip: Clip,
     scheme: z.infer<typeof ClipGettableProp>
 ) {
-    let notes: any[] = []
-    if (scheme.notes) {
-        delete scheme.notes
-        const rawNotes = await getAllNotes(clip)
-        notes = rawNotes.map(abbreviateNoteFields)
-    }
-    const res = await getObjProps(clip, scheme)
-    return {
-        ...res,
-        notes
-    }
+    const { notes, selected_notes, ...properties } = scheme
+    const res = await getObjProps(clip, properties)
+    if (notes) res.notes = (await getAllNotes(clip)).map(abbreviateNoteFields)
+    if (selected_notes) res.selected_notes = (await clip.getSelectedNotesExtended()).map(abbreviateNoteFields)
+    return res
 }
 
 /**
@@ -231,7 +224,7 @@ export async function getSongViewProps(
     const props = await getObjProps(song.view, scheme)
 
     if (scheme.detail_clip && (props.detail_clip === null || props.detail_clip === undefined)) {
-        throw new Error('please open piano roll')
+        throw ErrorTypes.ABLETON_ERROR('No clip is currently selected in Detail View (Piano Roll). Select a clip in Ableton Live first.')
     }
 
     for (const key of Object.keys(props)) {
@@ -253,9 +246,15 @@ export async function getSongViewProps(
 }
 
 export async function getDeviceParamterProps(parameter: DeviceParameter) {
-    const props = await getObjProps(parameter, DeviceParameterGettableProperties)
+    // Live rejects value_items on continuous parameters; this is expected, not a read failure.
+    const isQuantized = await parameter.get('is_quantized')
+    const fields = Object.fromEntries(Object.keys(DeviceParameterGettableProperties.shape)
+        .filter(key => key !== 'is_quantized' && (key !== 'value_items' || isQuantized))
+        .map(key => [key, true]))
+    const props = await getObjProps(parameter, fields)
     return {
         ...props,
+        is_quantized: isQuantized,
         id: parameter.raw.id
     }
 }
@@ -277,10 +276,120 @@ export async function getDeviceProps(
                 props[typedKey] = await Promise.all((value as DeviceParameter[]).map(parameter => {
                     return getDeviceParamterProps(parameter)
                 }))
+            } else if (firstValue instanceof Chain || firstValue instanceof DrumChain) {
+                props[typedKey] = (value as Chain[]).map(chain => chain.raw)
+            } else if (firstValue instanceof DrumPad) {
+                props[typedKey] = (value as DrumPad[]).map(pad => pad.raw)
+            }
+        } else if (value instanceof Chain) {
+            props[typedKey] = value.raw
+        }
+    }
+    return props
+}
+
+/**
+ * Get raw chain object
+ * @param id Chain ID
+ * @returns Raw chain object
+ */
+export function getRawChainById(id: string): RawChain {
+    if (!id) {
+        throw ErrorTypes.INVALID_ARGUMENT('Chain ID is required')
+    }
+
+    return {
+        id: id,
+        name: '',
+        color: null,
+        mute: false,
+        solo: false,
+    }
+}
+
+export function getChainById(id: string) {
+    const rawChain = getRawChainById(id)
+    return new Chain(ableton, rawChain)
+}
+
+/**
+ * get chain propertys
+ */
+export async function getChainProps(
+    chain: Chain,
+    schema: z.infer<typeof ChainGettableProperties>
+) {
+    const props = await getObjProps(chain, schema)
+    for (const key of Object.keys(props)) {
+        const typedKey = key as keyof typeof props
+        const value = props[typedKey]
+        if (Array.isArray(value) && value.length > 0) {
+            if (key === 'devices') {
+                props[typedKey] = (value as Device[]).map(device => device.raw)
+            }
+        } else if (value instanceof ChainMixerDevice) {
+            const mixer = await getObjProps(value, { volume: true, panning: true, sends: true, chain_activator: true })
+            for (const [name, parameter] of Object.entries(mixer)) {
+                if (parameter instanceof DeviceParameter) mixer[name] = await getDeviceParamterProps(parameter)
+                else if (Array.isArray(parameter)) mixer[name] = await Promise.all(parameter.map(getDeviceParamterProps))
+            }
+            props[typedKey] = mixer
+        }
+    }
+    return props
+}
+
+export function modifyChainProp(chain: Chain, property: z.infer<typeof ChainSettableProp>) {
+    return modifyObjProps(chain, property, ChainSettableProp)
+}
+
+/**
+ * Get raw drum pad object
+ * @param id Drum pad ID
+ * @returns Raw drum pad object
+ */
+export function getRawDrumPadById(id: string): RawDrumPad {
+    if (!id) {
+        throw ErrorTypes.INVALID_ARGUMENT('Drum pad ID is required')
+    }
+
+    return {
+        id: id,
+        name: '',
+        note: null,
+        mute: false,
+        solo: false,
+    }
+}
+
+export function getDrumPadById(id: string) {
+    const rawDrumPad = getRawDrumPadById(id)
+    return new DrumPad(ableton, rawDrumPad)
+}
+
+/**
+ * get drum pad propertys
+ */
+export async function getDrumPadProps(
+    drumPad: DrumPad,
+    schema: z.infer<typeof DrumPadGettableProperties>
+) {
+    const props = await getObjProps(drumPad, schema)
+    for (const key of Object.keys(props)) {
+        const typedKey = key as keyof typeof props
+        const value = props[typedKey]
+        if (Array.isArray(value) && value.length > 0) {
+            const firstValue = value[0]
+            if (firstValue instanceof Chain || firstValue instanceof DrumChain) {
+                props[typedKey] = (value as Chain[]).map(chain => chain.raw)
             }
         }
     }
     return props
+}
+
+export function modifyDrumPadProp(drumPad: DrumPad, property: z.infer<typeof DrumPadSettableProp>) {
+    return modifyObjProps(drumPad, property, DrumPadSettableProp)
 }
 
 /**
@@ -308,7 +417,7 @@ export async function modifyDeviceParameterVal(parameter: DeviceParameter, value
     if (value > max || value < min) {
         throw new Error(`parameter ${name} value ${value} is out of range (min: ${min}, max: ${max})`)
     }
-    await parameter.set('value', value)
+    await modifyObjProps(parameter, { value }, z.object({ value: z.number().finite() }))
 }
 
 export async function getMixerDeviceProps(device: MixerDevice) {
@@ -348,7 +457,7 @@ export async function getClipSlotProps(clipSlot: ClipSlot) {
         const typedKey = key as keyof typeof props
         const value = props[typedKey]
         if (value instanceof Clip) {
-            props[typedKey] = getClipProps(value, ClipGettableProp)
+            props[typedKey] = value.raw
         } else {
             props[typedKey] = value
         }
@@ -371,7 +480,7 @@ export function getRawTrackById(trackId: string): RawTrack {
         name: '',
         color: 0,
         color_index: 0,
-        is_foldable: false,
+        type: 'midi',
         is_grouped: false,
         mute: false,
         solo: false,
@@ -467,7 +576,7 @@ export function getRawDeviceById(id: string): RawDevice {
     return {
         id: id,
         name: '',
-        type: DeviceType.Undefined,
+        type: 'undefined',
         class_name: '',
     }
 }

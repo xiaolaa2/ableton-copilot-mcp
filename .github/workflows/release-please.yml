@@ -25,7 +25,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
       
       - name: Enable Corepack
         run: corepack enable
@@ -35,6 +35,23 @@ jobs:
 
       - name: Build
         run: yarn run build
+
+      - name: Unit tests
+        run: yarn test:run
+
+      - name: Setup Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Remote Script tests
+        run: python3 -m unittest discover -s tests/python -v
+
+      - name: MCP smoke test
+        run: node tests/smoke.mjs
+
+      - name: Lint
+        run: yarn lint
 
   release-please:
     runs-on: ubuntu-latest
@@ -50,7 +67,7 @@ jobs:
           release-type: node
 
   publish:
-    needs: release-please
+    needs: [ci, release-please]
     runs-on: ubuntu-latest
     if: needs.release-please.outputs.release_created
     steps:
@@ -60,7 +77,7 @@ jobs:
       - name: Setup Node.js
         uses: actions/setup-node@v4
         with:
-          node-version: '20'
+          node-version: '22'
           registry-url: 'https://registry.npmjs.org/'
       
       - name: Enable Corepack

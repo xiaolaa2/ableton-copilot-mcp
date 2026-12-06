@@ -1,11 +1,13 @@
 import { z } from 'zod'
 import { tool } from '../mcp/decorators/tool.js'
 import { commomProp, SongGettableProps, SongSettableProp, SongViewGettableProps, SongViewSettableProp, TrackType, ZodTrackType } from '../types/zod-types.js'
-import { Track } from 'ableton-js/ns/track'
+import { editProject, readProjectState } from '../utils/project-state.js'
 import { Result } from '../utils/common.js'
 import { getSongProperties, getSongViewProps, modifySongProp, modifySongViewProp } from '../utils/obj-utils.js'
 import { ableton } from '../ableton.js'
 import { recordByTimeRange } from '../utils/record-utils.js'
+import { logger } from '../main.js'
+import { createCuePoint, deleteCuePoint } from '../utils/cue-utils.js'
 
 class SongTools {
 
@@ -16,6 +18,44 @@ class SongTools {
     })
     async getSongProperties(propertys: z.infer<typeof SongGettableProps>) {
         return await getSongProperties(ableton.song, propertys)
+    }
+
+    @tool({
+        name: 'get_all_tracks',
+        description: `List all tracks in the current song with their live IDs, names, and types (regular tracks and return
+tracks). Use this to find a track_id when you only know the track name or position, or at the start of a session to build a
+name-to-id map - track ids can change across session saves, so don't rely on a cached id from a previous session.
+Returns each track's name individually rather than via get_song_properties({tracks: true}), which can be slower to fail
+for a single track with an unusual name/state and take the whole list down with it.`,
+        paramsSchema: {}
+    })
+    async getAllTracks() {
+        const tracks = await ableton.song.get('tracks')
+        const returnTracks = await ableton.song.get('return_tracks')
+
+        const results: { index: number | string, id: string, name: string, type: string, error?: string }[] = []
+
+        await Promise.all(tracks.map(async (track, index) => {
+            try {
+                const name = await track.get('name')
+                results[index] = { index, id: track.raw.id, name, type: track.raw.type }
+            } catch (error) {
+                results[index] = { index, id: track.raw.id, name: track.raw.name, type: track.raw.type, error: String(error) }
+                logger.warn(`Failed to get name for track ${track.raw.id}: ${error instanceof Error ? error.message : String(error)}`)
+            }
+        }))
+
+        const returnResults = await Promise.all(returnTracks.map(async (track, index) => {
+            try {
+                const name = await track.get('name')
+                return { index: `return_${index}`, id: track.raw.id, name, type: 'return' }
+            } catch (error) {
+                logger.warn(`Failed to get name for return track ${track.raw.id}: ${error instanceof Error ? error.message : String(error)}`)
+                return { index: `return_${index}`, id: track.raw.id, name: track.raw.name, type: 'return', error: String(error) }
+            }
+        }))
+
+        return [...results, ...returnResults]
     }
 
     @tool({
@@ -50,58 +90,65 @@ class SongTools {
         description: 'create track and return raw track',
         paramsSchema: {
             type: ZodTrackType,
-            index: z.number().optional().default(0).describe('[int] index of track default 0, range [0, track count]'),
+            index: z.number().int().nonnegative().optional().default(0).describe('[int] index of track default 0, range [0, track count]'),
         }
     })
-    async createTrack({ type, index = 0 }: { type: TrackType, index?: number }) {
-        let track: Track
-        switch (type) {
-            case TrackType.midi:
-                track = await ableton.song.createMidiTrack(index)
-                break
-            case TrackType.audio:
-                track = await ableton.song.createAudioTrack(index)
-                break
-            case TrackType.return:
-                track = await ableton.song.createReturnTrack()
-                break
-        }
-        return track.raw
+    async createTrack(args: { type: TrackType, index?: number, expected_project_rev: string }) {
+        return editProject('create_track', args)
     }
 
     @tool({
         name: 'delete_track',
-        description: 'delete track by index',
-        paramsSchema: {
-            index: z.number().describe('[int] index of track'),
-            type: ZodTrackType,
-        }
+        description: 'Delete a track by its current track_id. Resolves and validates ownership in Live; never deletes by a stale index.',
+        paramsSchema: { track_id: z.string() }
     })
-    async deleteTrack({ index, type }: { index: number, type: TrackType }) {
-
-        switch (type) {
-            case TrackType.midi:
-            case TrackType.audio:
-                await ableton.song.deleteTrack(index)
-                break
-            case TrackType.return:
-                await ableton.song.deleteReturnTrack(index)
-                break
-            default:
-                throw new Error('Invalid track type')
-        }
-        return Result.ok()
+    async deleteTrack(args: { track_id: string, expected_project_rev: string }) {
+        return editProject('delete_track', args)
     }
 
     @tool({
         name: 'duplicate_track',
-        description: 'duplicate midi or audio track by index',
+        description: 'Duplicate a regular track by its current track_id; returns the new track.',
+        paramsSchema: { track_id: z.string() }
+    })
+    async duplicateTrack(args: { track_id: string, expected_project_rev: string }) {
+        return editProject('duplicate_track', args)
+    }
+
+    @tool({
+        name: 'get_project_state',
+        description: 'Read a short project structure revision for track/device/clip creation, duplication, deletion and device loading. No notes or full object snapshots are returned. Refresh after a structure conflict and replan.',
+        paramsSchema: {}
+    })
+    async getProjectState() {
+        return readProjectState()
+    }
+
+    @tool({
+        name: 'create_cue_point',
+        description: `Create an arrangement locator (cue point) at the given time, optionally renamed. Existing cues are preserved and reported as errors. Stop recording first. If the song is
+currently playing, playback is paused first and resumed afterwards - jumping the playhead to set a cue while the transport
+is running can drift the actual cue time away from what was requested.`,
         paramsSchema: {
-            index: z.number().describe('[int] index of track'),
+            time: commomProp.time.min(0),
+            name: z.string().optional().describe('name for the new cue point; leave unset to use the default Live-assigned name'),
         }
     })
-    async duplicateTrack({ index }: { index: number }) {
-        await ableton.song.duplicateTrack(index)
+    async createCuePoint({ time, name }: { time: number, name?: string }) {
+        const cue = await createCuePoint(ableton.song, time, name === undefined ? undefined : async cue => { await cue.set('name', name) })
+        return Result.data({ id: cue.raw.id, name: name ?? cue.raw.name, time: cue.raw.time })
+    }
+
+    @tool({
+        name: 'delete_cue_point',
+        description: `Delete an arrangement locator (cue point) by id. If the song is currently playing, playback is
+paused first and resumed afterwards, for the same reason as create_cue_point.`,
+        paramsSchema: {
+            id: z.string().describe('cue point id, get from get_song_properties({cue_points: true}) or create_cue_point'),
+        }
+    })
+    async deleteCuePoint({ id }: { id: string }) {
+        await deleteCuePoint(ableton.song, id)
         return Result.ok()
     }
 
@@ -114,7 +161,7 @@ class SongTools {
             2. Set the recording track's input routing to Resample or a specific audio track/input routing(get from get_track_available_input_routings tool)
             3. After recording, disable the track's record mode`,
         paramsSchema: {
-            start_time: commomProp.time,
+            start_time: commomProp.time.min(0),
             end_time: z.number().describe('[int] end time of record'),
         }
     })

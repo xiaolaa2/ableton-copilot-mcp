@@ -1,3 +1,4 @@
+import { editMidiState, expectedRevision } from '../utils/midi-state.js'
 import { z } from 'zod'
 import { tool } from '../mcp/decorators/tool.js'
 import { commomProp, TrackGettableProps, TrackSettableProp } from '../types/zod-types.js'
@@ -8,19 +9,29 @@ import { getDeviceParamterProps, modifyDeviceParameterVal } from '../utils/obj-u
 import { ErrorTypes } from '../mcp/error-handler.js'
 import { ableton } from '../ableton.js'
 import { getNotes } from '../utils/clip-utils.js'
+import { editProject } from '../utils/project-state.js'
 
 class TrackTools {
 
     @tool({
         name: 'get_track_properties',
-        description: 'get track properties. To get specific properties, set the corresponding property name to true in the properties parameter',
+        description: 'Get track properties. Set desired property names to true in properties, or omit properties to read basic track metadata.',
         paramsSchema: {
             track_id: z.string(),
-            properties: TrackGettableProps,
+            properties: TrackGettableProps.optional().describe('Properties to fetch (set keys to true; omit for basic track info)'),
         }
-    }) async getTracksProperty({ track_id, properties }: { track_id: string, properties: z.infer<typeof TrackGettableProps> }) {
+    }) async getTracksProperty({ track_id, properties }: { track_id: string, properties?: z.infer<typeof TrackGettableProps> }) {
         const track = getTrackById(track_id)
-        return await getTrackProps(track, properties)
+        const effectiveProps = properties ?? {
+            name: true,
+            color: true,
+            mute: true,
+            solo: true,
+            arm: true,
+            has_midi_input: true,
+            has_audio_input: true,
+        }
+        return await getTrackProps(track, effectiveProps)
     }
 
     @tool({
@@ -28,45 +39,17 @@ class TrackTools {
         description: 'Creates an empty MIDI clip on the track and returns the created clip information',
         paramsSchema: {
             track_id: z.string(),
-            length: z.number().describe('Length is given in beats and must be a greater value than 0.0.'),
-            time: commomProp.time,
+            length: z.number().positive().describe('Length is given in beats and must be a greater value than 0.0.'),
+            time: commomProp.time.min(0),
         }
     })
-    async createEmptyMidiClip({ track_id, length, time }: { track_id: string, length: number, time: number }) {
-        // Get track object
-        const track = getTrackById(track_id)
-
-        // Get all clip slots from the track
-        const clipSlots = await track.get('clip_slots')
-        const lastClipSlot = clipSlots.at(-1)
-
-        // Check if there is an available clip slot
-        if (!lastClipSlot) {
-            throw new Error('No clip slot available')
-        }
-
-        // Check if last slot has clip, delete if exists
-        const hasExistingClip = await lastClipSlot.get('has_clip')
-        if (hasExistingClip) {
-            await lastClipSlot.deleteClip()
-        }
-
-        // Create new empty MIDI clip
-        await lastClipSlot.createClip(length)
-
-        // Get newly created clip and duplicate to arrangement view
-        const newlyCreatedClip = await lastClipSlot.get('clip')
-        if (newlyCreatedClip) {
-            const clip = await track.duplicateClipToArrangement(newlyCreatedClip, time)
-            return Result.data(clip.raw)
-        }
-
-        throw new Error('Failed to create MIDI clip')
+    async createEmptyMidiClip(args: { track_id: string, length: number, time: number, expected_project_rev: string }) {
+        return editProject('create_midi_clip', args)
     }
 
     @tool({
         name: 'set_tracks_property',
-        description: 'batch set tracks property',
+        description: 'Batch set track properties. Undo groups each track including its mixer values. Live API name/solo and arm/view states are not restored by Undo; undo_excluded reports them.',
         paramsSchema: {
             tracks: z.array(z.object({
                 track_id: z.string().describe('get track id by get_all_tracks'),
@@ -75,8 +58,7 @@ class TrackTools {
         }
     })
     async setTracksProperty({ tracks }: { tracks: { track_id: string, property: z.infer<typeof TrackSettableProp> }[] }) {
-        await batchModifyTrackProp(tracks)
-        return Result.ok()
+        return batchModifyTrackProp(tracks)
     }
 
     @tool({
@@ -88,21 +70,24 @@ class TrackTools {
             time: z.number(),
         }
     })
-    async duplicateClipToTrack({ clip_id, track_id, time }: { clip_id: string, track_id: string, time: number }) {
-        const track = getTrackById(track_id)
-        const clip = await track.duplicateClipToArrangement(clip_id, time)
-        return Result.data(clip.raw)
+    async duplicateClipToTrack(args: { clip_id: string, track_id: string, time: number, expected_project_rev: string }) {
+        return editProject('duplicate_clip_to_track', args)
     }
 
     @tool({
         name: 'delete_clip',
-        description: 'delete clip by id',
+        description: 'Delete a clip. MIDI clips require expected_rev from a full get_clip_notes read. User changes cause a conflict; reread and replan.',
         paramsSchema: {
             track_id: z.string(),
             clip_id: z.string(),
+            expected_rev: expectedRevision.optional(),
         }
     })
-    async deleteClipById({ track_id, clip_id }: { track_id: string, clip_id: string }) {
+    async deleteClipById({ track_id, clip_id, expected_rev }: { track_id: string, clip_id: string, expected_rev?: string }) {
+        const clip = getClipById(clip_id)
+        if (expected_rev || await clip.get('is_midi_clip', false)) {
+            return editMidiState(clip, expected_rev!, 'delete', { track_id })
+        }
         const track = getTrackById(track_id)
         await track.deleteClip(clip_id)
         return Result.ok()
@@ -110,16 +95,14 @@ class TrackTools {
 
     @tool({
         name: 'delete_device',
-        description: 'delete device by index, start from 0',
+        description: 'Delete a device by device_id, after checking it belongs to track_id. Reread IDs after Undo/Redo.',
         paramsSchema: {
             track_id: z.string(),
-            index: z.number(),
+            device_id: z.string(),
         }
     })
-    async deleteDeviceByIndex({ track_id, index }: { track_id: string, index: number }) {
-        const track = getTrackById(track_id)
-        await track.deleteDevice(index)
-        return Result.ok()
+    async deleteDeviceById(args: { track_id: string, device_id: string, expected_project_rev: string }) {
+        return editProject('delete_device', args)
     }
 
     @tool({
@@ -156,13 +139,16 @@ get_all_tracks + get_track_properties + get_clip_notes just to see what's alread
                 const clips = (props.arrangement_clips ?? []) as { id: string, name: string, start_time: number, end_time: number }[]
 
                 const clipsWithNoteCount = await Promise.all(clips.map(async (clip) => {
-                    let note_count = 0
+                    let note_count: number | null = null
+                    let note_error: string | undefined
                     try {
                         const clipObj = getClipById(clip.id)
-                        const notes = await getNotes(clipObj, 0, 128, 0, 99999999999999)
-                        note_count = notes.length
-                    } catch {
-                        // audio clips and clips that fail to read notes just report 0
+                        if (await clipObj.get('is_midi_clip', false)) {
+                            const notes = await getNotes(clipObj, 0, 128, 0, 99999999999999)
+                            note_count = notes.length
+                        }
+                    } catch (error) {
+                        note_error = String(error)
                     }
                     return {
                         id: clip.id,
@@ -171,12 +157,14 @@ get_all_tracks + get_track_properties + get_clip_notes just to see what's alread
                         end_time: clip.end_time,
                         length: clip.end_time - clip.start_time,
                         note_count,
+                        ...(note_error ? { note_error } : {}),
                     }
                 }))
                 clipsWithNoteCount.sort((a, b) => a.start_time - b.start_time)
 
                 return {
                     track_id,
+                    ...(props.read_status ? { read_status: props.read_status, errors: props.errors } : {}),
                     name: props.name,
                     type: props.has_midi_input ? 'midi' : (props.has_audio_input ? 'audio' : 'other'),
                     mute: props.mute,
@@ -197,39 +185,13 @@ in one call. Each entry is isolated - one failure doesn't fail the rest of the b
         paramsSchema: {
             clips: z.array(z.object({
                 track_id: z.string(),
-                length: z.number().describe('Length is given in beats and must be a greater value than 0.0.'),
-                time: commomProp.time,
-            }))
+                length: z.number().positive().describe('Length is given in beats and must be a greater value than 0.0.'),
+                time: commomProp.time.min(0),
+            })).min(1).max(128)
         }
     })
-    async createClipsBatch({ clips }: { clips: { track_id: string, length: number, time: number }[] }) {
-        const results = await Promise.all(clips.map(async ({ track_id, length, time }) => {
-            try {
-                const track = getTrackById(track_id)
-                const clipSlots = await track.get('clip_slots')
-                const lastClipSlot = clipSlots.at(-1)
-                if (!lastClipSlot) {
-                    throw new Error('No clip slot available')
-                }
-
-                const hasExistingClip = await lastClipSlot.get('has_clip')
-                if (hasExistingClip) {
-                    await lastClipSlot.deleteClip()
-                }
-
-                await lastClipSlot.createClip(length)
-                const newlyCreatedClip = await lastClipSlot.get('clip')
-                if (!newlyCreatedClip) {
-                    throw new Error('Failed to create MIDI clip')
-                }
-
-                const clip = await track.duplicateClipToArrangement(newlyCreatedClip, time)
-                return { track_id, status: 'ok' as const, clip: clip.raw }
-            } catch (error) {
-                return { track_id, status: 'error' as const, error: error instanceof Error ? error.message : String(error) }
-            }
-        }))
-        return Result.data(results)
+    async createClipsBatch(args: { clips: { track_id: string, length: number, time: number }[], expected_project_rev: string }) {
+        return editProject('create_clips_batch', args)
     }
 
     @tool({
@@ -287,10 +249,8 @@ send_index and the parameter's min/max from get_track_sends first.`,
             position: z.number().min(0).max(1576800).describe('position in beats'),
         }
     })
-    async createAudioClip({ track_id, file_path, position }: { track_id: string, file_path: string, position: number }) {
-        const track = getTrackById(track_id)
-        await track.createAudioClip(file_path, position)
-        return Result.ok()
+    async createAudioClip(args: { track_id: string, file_path: string, position: number, expected_project_rev: string }) {
+        return editProject('create_audio_clip', args)
     }
 }
 

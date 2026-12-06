@@ -2,11 +2,11 @@ import { logger } from '../main.js'
 import { getOperationHistoryRepository, getSnapshotRepository } from '../db.js'
 import { OperationHistory, OperationStatus } from '../entities/OperationHistory.js'
 import { NoteSnapshotData, Snapshot, SnapshotType } from '../entities/Snapshot.js'
-import { getClipById, isNoteExtendedArray } from './obj-utils.js'
+import { getClipById } from './obj-utils.js'
 import { FindOneOptions } from 'typeorm'
-import { removeAllNotes, setNotesExtended } from './clip-utils.js'
+import { editMidiState } from './midi-state.js'
 import { ErrorTypes } from '../mcp/error-handler.js'
-import { Note } from 'ableton-js/util/note'
+import { ApiError } from '../mcp/error-handler.js'
 
 export async function createOperationHistory(
     operation: Omit<OperationHistory, 'id' | 'createdAt'>
@@ -89,7 +89,7 @@ export async function getSnapShotByHistoryId(historyId: number): Promise<Snapsho
     }
 }
 
-export async function rollbackByHistoryId(historyId: number): Promise<void> {
+export async function rollbackByHistoryId(historyId: number, expectedRev: string) {
     const history = await getOperationHistoryById(historyId)
     if (!history) {
         throw ErrorTypes.NOT_FOUND(`Operation history not found for historyId: ${historyId}`)
@@ -102,6 +102,9 @@ export async function rollbackByHistoryId(historyId: number): Promise<void> {
 
     const snapshot = await getSnapShotByHistoryId(historyId)
     if (!snapshot) {
+        const result = JSON.parse(history.execution_result || '{}')
+        const input = JSON.parse(history.input_params || '{}')
+        if (result.undo_token && input.clip_id) return rollbackNoteSnapshot({ clip_id: input.clip_id, notes: [] }, expectedRev, result.undo_token)
         throw ErrorTypes.NOT_FOUND(`Snapshot not found for historyId: ${historyId}`)
     }
     if (!snapshot.snapshot_data) {
@@ -112,29 +115,21 @@ export async function rollbackByHistoryId(historyId: number): Promise<void> {
         case SnapshotType.NOTE:
             {
                 const noteData = JSON.parse(snapshot.snapshot_data) as NoteSnapshotData
-                await rollbackNoteSnapshot(noteData)
-                break
+                const result = JSON.parse(history.execution_result || '{}')
+                return rollbackNoteSnapshot(noteData, expectedRev, result.undo_token)
             }
         default:
             throw ErrorTypes.INTERNAL_ERROR('Unsupported snapshot type')
     }
 }
 
-async function rollbackNoteSnapshot(snapshot_data: NoteSnapshotData): Promise<void> {
-    const { clip_id, notes } = snapshot_data
-    const clip = getClipById(clip_id)
-    if (!clip) {
-        throw ErrorTypes.NOT_FOUND(`Clip with id ${clip_id} not found during rollback.`)
+async function rollbackNoteSnapshot(snapshot: NoteSnapshotData, expectedRev: string, undoToken?: string) {
+    if (!undoToken) {
+        throw new ApiError('MIDI_UNDO_EXPIRED', 'This history has no selective undo record.', 409, {
+            applied: false,
+            recovery: 'manual_review',
+            action: 'Read the current notes and plan an explicit edit. Legacy full snapshots cannot be restored automatically because that could overwrite user changes.',
+        })
     }
-    if (!notes) {
-        throw ErrorTypes.INTERNAL_ERROR(`Notes data is empty for clipId: ${clip_id}`)
-    }
-    await removeAllNotes(clip)
-
-    // Since there is no set_notes_extend method, we need to use set_notes and apply_note_modifications instead
-    if (isNoteExtendedArray(notes)) {
-        await setNotesExtended(clip, notes)
-    } else {
-        await clip.setNotes(notes as Note[])
-    }
+    return editMidiState(getClipById(snapshot.clip_id), expectedRev, 'undo', { undo_token: undoToken })
 }

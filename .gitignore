@@ -32,6 +32,6 @@ Thumbs.db
 # Test
 test-plan.md
 
-# tests
-tests/utils/*.test.ts
-tests/tools/*.test.ts
+# Python Remote Script cache
+__pycache__/
+*.pyc

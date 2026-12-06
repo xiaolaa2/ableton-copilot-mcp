@@ -1,8 +1,12 @@
 import { McpServer } from '@modelcontextprotocol/sdk/server/mcp.js'
 import { CallToolResult } from '@modelcontextprotocol/sdk/types.js'
-import { ZodRawShape } from 'zod'
+import { z, ZodRawShape } from 'zod'
+import { STRUCTURAL_TOOLS, projectRevision } from '../../utils/project-state.js'
+import { checkMidiProtocol } from '../../utils/midi-protocol.js'
+import { PROJECT_WRITE_TOOLS, projectUndoExceptions } from '../../utils/project-undo.js'
+import { GUARDED_MIDI_TOOLS, midiOperation } from '../../utils/midi-operation.js'
 import { ErrorTypes, handleError } from '../error-handler.js'
-import { ableton } from '../../ableton.js'
+import { ableton, ensureAbletonConnected } from '../../ableton.js'
 import { FactoryContainer } from '../core.js'
 import { OperationStatus } from '../../entities/OperationHistory.js'
 import { createOperationHistory, updateOperationHistoryById } from '../../utils/snapshot-utils.js'
@@ -16,13 +20,17 @@ async function processToolReq(
     enableSnapshot: boolean = false,
     skipAbletonCheck: boolean = false
 ): Promise<CallToolResult | Promise<CallToolResult>> {
-    let historyId = null
+    let historyId: number | null = null
     const startTime = performance.now()
     
     try {
-        // Check Ableton connection status
-        if (!skipAbletonCheck && !ableton.isConnected()) {
+        // Check Ableton connection status (awaiting initial cold-start handshake if in progress)
+        if (!skipAbletonCheck && !await ensureAbletonConnected()) {
             throw ErrorTypes.ABLETON_ERROR('Ableton is not connected, please check if Ableton is running.')
+        }
+
+        if (PROJECT_WRITE_TOOLS.has(toolName) && !await checkMidiProtocol((name, args) => ableton.internal.sendCommand(name, args))) {
+            throw ErrorTypes.ABLETON_ERROR('Remote Script undo support is missing. Run --install-scripts and restart Live before editing. No changes applied.')
         }
 
         // Create operation history record (if enabled)
@@ -36,10 +44,18 @@ async function processToolReq(
         }
 
         // Execute original function
-        const ans = await originalFunc({
-            ...argsObj,
+        const { operation_id, ...toolArgs } = argsObj as Record<string, any>
+        const result = await midiOperation.run(operation_id, () => originalFunc({
+            ...toolArgs,
             ...(enableSnapshot ? { historyId } : {}),
-        })
+        }))
+
+        const undoExceptions = projectUndoExceptions(toolName, toolArgs)
+        const ans = undoExceptions.length ? {
+            result,
+            undo_excluded: undoExceptions,
+            action: 'Live Undo does not restore these API properties; reset them explicitly if needed.',
+        } : result
 
         // Update operation history record (if enabled)
         if (enableSnapshot && historyId) {
@@ -126,7 +142,15 @@ export function tool(options?: {
                 server.tool(
                     toolName,
                     options.description ?? '',
-                    options.paramsSchema ?? {},
+                    {
+                        ...options.paramsSchema,
+                        ...(STRUCTURAL_TOOLS.has(toolName) ? { expected_project_rev: projectRevision } : {}),
+                        ...((GUARDED_MIDI_TOOLS.has(toolName) || STRUCTURAL_TOOLS.has(toolName)) ? {
+                            operation_id: z.string().min(1).max(128).optional().describe(
+                                'Stable edit ID. Reuse with identical arguments AND original revision after a lost reply. Use a new ID for a new edit. Omit to deduplicate identical revision-bound requests automatically.'
+                            ),
+                        } : {}),
+                    },
                     async (args) => {
                         return await processToolReq(args, originalFunc, toolName, options.enableSnapshot, options.skipAbletonCheck)
                     }

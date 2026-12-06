@@ -1,89 +1,47 @@
-import { Result } from './common.js'
-import { Song } from 'ableton-js/ns/song'
-import { Mutex } from 'async-mutex'
-import { logger } from '../main.js'
+import type { Song } from 'ableton-js/ns/song'
+import { withOperationLock } from './operation-lock.js'
 
-const removeListenerFuncs: (() => Promise<boolean | undefined>)[] = []
-const mutex = new Mutex()
-
-/**
- * Sets up a listener for the record mode of the song.
- * When the record mode is set to false, all listeners are removed to prevent bugs when recording is stopped by user.
- */
-export async function setupRecordModeListener(song: Song) {
-    song.addListener('record_mode', async (mode: any) => {
-        if (!mode) {
-            // remove all listeners
-            const release = await mutex.acquire()
-            try {
-                for (const removeFunc of removeListenerFuncs) {
-                    await removeFunc()
+/** Poll fresh state so manual stops and reconnects cannot orphan a property listener. */
+export async function recordByTimeRange(song: Song, start_time: number, end_time: number) {
+    if (!Number.isFinite(start_time) || !Number.isFinite(end_time) || start_time < 0 || end_time <= start_time) {
+        throw new Error('Recording requires finite times with 0 <= start_time < end_time')
+    }
+    return withOperationLock('transport', async () => {
+        if (await song.get('record_mode', false)) throw new Error('Stop the current recording before starting another')
+        const originalLoop = await song.get('loop', false)
+        const originalStart = await song.get('start_time', false)
+        const errors: unknown[] = []
+        try {
+            await song.stopPlaying()
+            if (originalLoop) await song.set('loop', false)
+            await song.set('start_time', start_time)
+            await song.set('current_song_time', start_time)
+            await song.set('record_mode', 1)
+            // The "Start Playback with Record" preference may be disabled.
+            if (!await song.get('is_playing', false) && !await song.get('is_counting_in', false)) {
+                await song.continuePlaying()
+            }
+            while (true) {
+                const time = await song.get('current_song_time', false)
+                if (time >= end_time) break
+                const countingIn = await song.get('is_counting_in', false)
+                if (!await song.get('record_mode', false) || (!countingIn && !await song.get('is_playing', false))) {
+                    throw new Error('Recording was stopped before end_time')
                 }
-                logger.info(`remove ${removeListenerFuncs.length} listeners in record mode listener`)
-                // clear the array
-                removeListenerFuncs.length = 0
-            } catch (err) {
-                logger.error(err)
-            } finally {
-                release()
+                await new Promise(resolve => setTimeout(resolve, 100))
+            }
+        } catch (error) {
+            errors.push(error)
+        } finally {
+            // Attempt every cleanup even if a previous one fails.
+            try { await song.set('record_mode', 0) } catch (error) { errors.push(error) }
+            try { await song.stopPlaying() } catch (error) { errors.push(error) }
+            try { await song.set('start_time', originalStart) } catch (error) { errors.push(error) }
+            if (originalLoop) {
+                try { await song.set('loop', true) } catch (error) { errors.push(error) }
             }
         }
-    })
-}
-
-export async function recordByTimeRange(song: Song, start_time: number, end_time: number) {
-    await song.set('start_time' as any, start_time)
-    await song.set('record_mode', 1)
-    return new Promise<string>((resolve, reject) => {
-        let removeFunc: (() => Promise<boolean | undefined>) | undefined
-        song.addListener('current_song_time', async (time) => {
-            try {
-                if (time >= end_time) {
-                    // remove this listener
-                    if (removeFunc) {
-                        const release = await mutex.acquire()
-                        try {
-                            if (removeListenerFuncs.includes(removeFunc)) {
-                                await removeFunc()
-                                // remove from array
-                                removeListenerFuncs.splice(removeListenerFuncs.indexOf(removeFunc), 1)
-                                logger.info('remove listener in record_by_time_range')
-                            }
-                        } finally {
-                            release()
-                        }
-                    }
-                    await song.set('record_mode', 0)
-                    await song.stopPlaying()
-                    resolve(Result.ok())
-                }
-            } catch (err) {
-                if (removeFunc) {
-                    const release = await mutex.acquire()
-                    try {
-                        if (removeListenerFuncs.includes(removeFunc)) {
-                            await removeFunc()
-                            // remove from array
-                            removeListenerFuncs.splice(removeListenerFuncs.indexOf(removeFunc), 1)
-                            logger.info('remove listener in record_by_time_range')
-                        }
-                    } finally {
-                        release()
-                    }
-                }
-                reject(`record_by_time_range failed: ${err}`)
-            }
-        }).then(async listenerRemoveFunc => {
-            removeFunc = listenerRemoveFunc
-            const release = await mutex.acquire()
-            try {
-                removeListenerFuncs.push(listenerRemoveFunc)
-            } finally {
-                release()
-            }
-        }).catch(err => {
-            logger.error(err)
-            resolve('record_by_time_range failed')
-        })
+        if (errors.length) throw new AggregateError(errors, `Recording failed: ${errors.map(String).join('; ')}`)
+        return 'ok'
     })
 }

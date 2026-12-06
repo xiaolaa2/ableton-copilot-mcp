@@ -35,14 +35,15 @@ try {
     // Initialize database
     await initializeDataSource(dbFile)
 
+    // Kick off Ableton WebSocket connection before starting MCP stdio so initial
+    // handshake runs concurrently with MCP client initialization.
+    void initAbleton(logger)
+
     // Start MCP server
     await startMcp({
         // Register tool classes, make decorators available
         tools: [BrowserTools, ClipTools, DeviceTools, HistoryTools, SongTools, TrackTools, ExtraTools, ApplicationTools]
     })
-
-    // Initialize Ableton connection
-    await initAbleton(logger)
 } catch (error) {
     logger.error('Error initializing Ableton Copilot MCP:', error)
 }

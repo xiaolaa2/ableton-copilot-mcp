@@ -4,6 +4,8 @@ import { GettableProperties as SongViewGettablePropsType, SettableProperties as 
 import { RawTrack, SettableProperties as TrackSettablePropType, GettableProperties as TrackGettablePropType } from 'ableton-js/ns/track'
 import { GettableProperties as DeviceGettablePropertiesType } from 'ableton-js/ns/device'
 import { GettableProperties as DeviceParameterGettablePropertiesType } from 'ableton-js/ns/device-parameter'
+import { GettableProperties as ChainGettablePropertiesType, SettableProperties as ChainSettablePropType } from 'ableton-js/ns/chain'
+import { GettableProperties as DrumPadGettablePropertiesType, SettableProperties as DrumPadSettablePropType } from 'ableton-js/ns/drum-pad'
 import { GettableProperties as MixerDeviceGettablePropType } from 'ableton-js/ns/mixer-device'
 import { GettableProperties as ClipGettablePropType } from 'ableton-js/ns/clip'
 import { GettableProperties as SceneGettablePropType } from 'ableton-js/ns/scene'
@@ -66,7 +68,7 @@ export const RAW_TRACK = createZodSchema<RawTrack>({
     name: z.string(),
     color: z.number().describe(commomProp.color.description ?? ''),
     color_index: commomProp.color_index,
-    is_foldable: z.boolean(),
+    type: z.enum(['audio', 'midi', 'return', 'main', 'group']),
     is_grouped: z.boolean(),
     mute: z.boolean(),
     solo: z.boolean(),
@@ -77,12 +79,11 @@ const MixerDeviceSettableProp = createZodSchema<Omit<MixerDeviceGettablePropType
         linear range 0.0 to 1.0. 0.0 is approx -69 dB (mute), 1.0 is +6 dB.`),
     panning: z.number().min(-1).max(1).optional().describe('[float] the pan of the device, -1... 1'),
     track_activator: z.number().optional().describe('[int] track activation state, 0 = track disabled, 1 = track enabled'),
-    left_split_stereo: z.number().min(0).max(1).optional()
+    left_split_stereo: z.number().min(-1).max(1).optional()
         .describe('[float] the stereo split of the device, -1... 1. Only works when panning_mode is "Split Stereo"'),
-    right_split_stereo: z.number().min(0).max(1).optional()
+    right_split_stereo: z.number().min(-1).max(1).optional()
         .describe('[float] the stereo split of the device, -1... 1. Only works when panning_mode is "Split Stereo"'),
-    panning_mode: z.number().optional().describe(`[int] Access to the 
-        Track mixer's pan mode: 0 = Stereo, 1 = Split Stereo..`),
+    panning_mode: z.enum(['stereo', 'stereo_split']).optional(),
 })
 
 export const MixerDeviceGettableProp = MixerDeviceSettableProp
@@ -93,18 +94,15 @@ export const TrackSettableProp = createZodSchema<TrackSettablePropType>({
     // color_index: commomProp.color_index,
     current_input_routing: z.string().optional().describe('set the input routing ,such as "Resampling 3-MIDI 4 Audio"'),
     current_input_sub_routing: z.string().optional(),
-    current_monitoring_state: z.number().optional(),
+    current_monitoring_state: z.enum(['IN', 'AUTO', 'OFF']).optional(),
     current_output_routing: z.string().optional(),
     current_output_sub_routing: z.string().optional(),
-    fired_slot_index: z.number().optional(),
-    fold_state: z.number().optional().describe(`0 = tracks within the Group Track are visible, 
-        1 = Group Track is folded and the tracks within the Group Track are hidden[only available if is_foldable = 1`),
+    fold_state: z.boolean().optional().describe('true = group track is folded'),
     implicit_arm: z.boolean().optional(),
-    input_routing_channel: z.number().optional(),
-    is_showing_chains: z.number().optional(),
+    input_routing_channel: z.string().optional().describe('Routing channel display name'),
+    is_showing_chains: z.boolean().optional(),
     mute: z.boolean().optional(),
     name: z.string().optional(),
-    playing_slot_index: z.number().optional(),
     solo: z.boolean().optional().describe('solo = true = track is soloed. '),
 }).extend({
     mixer_device: MixerDeviceSettableProp.optional(),
@@ -120,7 +118,6 @@ export const TrackGettableProps = createZodSchema<TrackGettablePropType>({
     can_be_armed: z.boolean().optional(),
     can_be_frozen: z.boolean().optional(),
     can_show_chains: z.boolean().optional(),
-    canonical_parent: z.boolean().optional(),
     color: z.boolean().optional(),
     current_input_routing: z.boolean().optional(),
     current_input_sub_routing: z.boolean().optional(),
@@ -162,8 +159,24 @@ export const ClipSettableProp = z.object({
     end_marker: z.number().optional(),
     gain: z.number().optional(),
     is_playing: z.boolean().optional(),
-    launch_mode: z.number().optional(),
-    launch_quantization: z.number().optional(),
+    launch_mode: z.enum(['trigger', 'gate', 'toggle', 'repeat']).optional(),
+    launch_quantization: z.enum([
+        'q_global',
+        'q_none',
+        'q_8_bars',
+        'q_4_bars',
+        'q_2_bars',
+        'q_bar',
+        'q_half',
+        'q_half_triplet',
+        'q_quarter',
+        'q_quarter_triplet',
+        'q_eighth',
+        'q_eighth_triplet',
+        'q_sixteenth',
+        'q_sixteenth_triplet',
+        'q_thirtysecond',
+    ]).optional(),
     loop_end: z.number().optional().describe('[float] For looped clips: loop end. For unlooped clips: clip end.'),
     loop_start: z.number().optional().describe(`[float] For looped clips: loop start.
         loop_start and loop_end are in absolute clip beat time if clip is MIDI or warped. 
@@ -184,15 +197,7 @@ Available for audio clips only.`),
     start_marker: z.number().optional().describe(`[float] The start marker of the clip in beats, 
         independent of the loop state. Cannot be set behind the end marker`),
     velocity_amount: z.number().optional(),
-    warp_mode: z.number().optional().describe(`[int] The Warp Mode of the clip as an integer index. Available Warp Modes are:
-        0 = Beats Mode
-        1 = Tones Mode
-        2 = Texture Mode
-        3 = Re-Pitch Mode
-        4 = Complex Mode
-        5 = REX Mode
-        6 = Complex Pro Mode
-        Available for audio clips only.`),
+    warp_mode: z.enum(['beats', 'tones', 'texture', 'repitch', 'complex', 'rex', 'complex_pro']).optional(),
     warping: z.boolean().optional().describe('Available for audio clips only.')
 })
 
@@ -227,7 +232,6 @@ export const ClipGettableProp = createZodSchema<ClipGettablePropType>({
     position: z.boolean().optional(),
     ram_mode: z.boolean().optional(),
     sample_length: z.boolean().optional(),
-    selected_notes: z.boolean().optional(),
     signature_denominator: z.boolean().optional(),
     signature_numerator: z.boolean().optional(),
     start_marker: z.boolean().optional(),
@@ -285,7 +289,7 @@ export const SongSettableProp = createZodSchema<SongSettablePropsType>({
     loop_start: z.number().optional().describe('[float] start of the arrangement loop in beats'),
     midi_recording_quantization: ZodRecordingQuantization.optional()
         .describe('[enum] The quantization value for MIDI recording'),
-    re_enable_automation_enabled: z.number().optional().describe('[int] The state of re-enable automation feature'),
+    re_enable_automation_enabled: z.boolean().optional(),
     record_mode: z.number().optional().describe('[int] 1 = the Arrangement Record button is on.'),
     song_length: z.number().optional().describe('[float] the length of the song in beats'),
     swing_amount: z.number().optional().describe('[float] The amount of swing applied'),
@@ -385,6 +389,36 @@ export const DeviceGettableProperties = createZodSchema<DeviceGettableProperties
     can_have_chains: z.boolean(),
     can_have_drum_pads: z.boolean(),
     parameters: z.boolean(),
+    chains: z.boolean().describe('[RawChain[]] The chains inside this rack device (Instrument/Audio Effect/MIDI Effect Rack). Empty on devices where can_have_chains is false.'),
+    return_chains: z.boolean().describe('[RawChain[]] The return chains of this rack device, if it has one (audio effect racks).'),
+    drum_pads: z.boolean().describe('[RawDrumPad[]] The drum pads of this Drum Rack device. Empty on devices where can_have_drum_pads is false.'),
+})
+
+export const ChainGettableProperties = createZodSchema<ChainGettablePropertiesType>({
+    name: z.boolean().describe('[string] The name of the chain'),
+    color: z.boolean().describe('[int|null] The RGB color of the chain'),
+    mute: z.boolean().describe('[boolean] Whether the chain is muted (Chain Activator off)'),
+    solo: z.boolean().describe('[boolean] Whether the chain is soloed, if supported'),
+    devices: z.boolean().describe('[RawDevice[]] The devices inside this chain'),
+    mixer_device: z.boolean().describe('[object] The chain mixer (volume/panning/sends/chain_activator)'),
+})
+
+export const ChainSettableProp = createZodSchema<ChainSettablePropType>({
+    mute: z.boolean().optional().describe('[boolean] Mute/unmute this chain (Chain Activator)'),
+    solo: z.boolean().optional().describe('[boolean] Solo/unsolo this chain, if supported'),
+})
+
+export const DrumPadGettableProperties = createZodSchema<DrumPadGettablePropertiesType>({
+    name: z.boolean().describe('[string] The name of the drum pad'),
+    note: z.boolean().describe('[int|null] The MIDI note number that triggers this pad'),
+    mute: z.boolean().describe('[boolean] Whether the drum pad is muted'),
+    solo: z.boolean().describe('[boolean] Whether the drum pad is soloed'),
+    chains: z.boolean().describe('[RawChain[]] The chain(s) inside this drum pad (usually 0 or 1)'),
+})
+
+export const DrumPadSettableProp = createZodSchema<DrumPadSettablePropType>({
+    mute: z.boolean().optional().describe('[boolean] Mute/unmute this drum pad'),
+    solo: z.boolean().optional().describe('[boolean] Solo/unsolo this drum pad'),
 })
 
 export const DeviceParameterGettableProperties = createZodSchema<DeviceParameterGettablePropertiesType>({
@@ -434,5 +468,4 @@ export const ApplicationGettableProps = createZodSchema<ApplicationGettablePropT
     current_dialog_button_count: z.boolean().optional().describe('Get current dialog button count'),
     current_dialog_message: z.boolean().optional().describe('Get current dialog message'),
     open_dialog_count: z.boolean().optional().describe('Get open dialog count'),
-    browser: z.boolean().optional().describe('Get browser information')
 })

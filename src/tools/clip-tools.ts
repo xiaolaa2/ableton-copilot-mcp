@@ -1,12 +1,23 @@
 import { tool } from '../mcp/decorators/tool.js'
 import { z } from 'zod'
 import { Note, NoteExtended } from 'ableton-js/util/note'
-import { NOTE, ClipSettableProp, ClipGettableProp, NOTE_EXTENED } from '../types/zod-types.js'
-import { batchModifyClipProp, getClipProps, NoteToNoteExtended } from '../utils/obj-utils.js'
+import { ClipSettableProp, ClipGettableProp } from '../types/zod-types.js'
+import { modifyClipProp, getClipProps } from '../utils/obj-utils.js'
 import { Result } from '../utils/common.js'
 import { getClipById } from '../utils/obj-utils.js'
-import { createNoteSnapshot, getNotes, removeNotesExtended, replaceClipNotesExtended } from '../utils/clip-utils.js'
-import { ableton } from '../ableton.js'
+import { createNoteSnapshot } from '../utils/clip-utils.js'
+import { readMidiState, editMidiState, expectedRevision, noteRange, midiPatch, newMidiNote, newExtendedMidiNote, type MidiPatch } from '../utils/midi-state.js'
+import { ApiError, ErrorTypes } from '../mcp/error-handler.js'
+
+function basicNotes(notes: Note[]) {
+    return notes.map(({ time, muted, ...note }) => ({ ...note, start_time: time, mute: muted }))
+}
+function snapshotWriter(clip: ReturnType<typeof getClipById>, historyId: number) {
+    return (notes: NoteExtended[]) => createNoteSnapshot(clip, historyId, notes)
+}
+function batchError(error: unknown) {
+    return error instanceof ApiError ? error.toResponse() : { code: 'INTERNAL_ERROR', message: String(error) }
+}
 
 const NOTE_FIELD_ABBREVIATIONS: Record<string, string> = {
     note_id: 'id',
@@ -33,7 +44,7 @@ class ClipTools {
 
     @tool({
         name: 'get_clip_properties',
-        description: 'Get clip properties by clip id. To get specific properties, set the corresponding property name to true in the properties parameter.',
+        description: 'Get clip properties by clip id. For MIDI editing, read notes and rev with get_clip_notes. To get specific properties, set the corresponding property name to true in the properties parameter.',
         paramsSchema: {
             clip_id: z.string(),
             properties: ClipGettableProp,
@@ -46,182 +57,111 @@ class ClipTools {
 
     @tool({
         name: 'get_clip_notes',
-        description: `Get clip notes by clip id. Returns NoteExtended array for Live 11+ and Note array for Live 10 and below.
-
-Field abbreviations in returned data:
-- id: note_id
-- p: pitch (MIDI note 0-127, 60=C3)
-- t: start_time (beats)
-- d: duration (beats)
-- v: velocity (0-127)
-- m: mute (boolean)
-- pr: probability (0-1, Live 11+)
-- rv: release_velocity (Live 11+)
-- vd: velocity_deviation (Live 11+)`,
+        description: `Read MIDI notes and rev. Omit all range fields for a full read (required for replace/crop/duplicate/rollback).
+Pass since_rev to receive added/removed/modified notes since a prior read; expired baselines fall back to mode=full. Delta modified entries contain only changed fields.
+Pass rev as expected_rev when editing. On conflict, reread and replan. Fields: id=note_id, p=pitch,
+t=start_time, d=duration, v=velocity, m=mute, pr=probability, rv=release_velocity, vd=velocity_deviation.`,
         paramsSchema: {
             clip_id: z.string(),
-            from_pitch: z.number().min(0).max(127),
-            from_time: z.number(),
-            time_span: z.number(),
-            pitch_span: z.number(),
+            since_rev: expectedRevision.optional().describe('Prior read revision for a compact delta; retain the same range.'),
+            from_pitch: noteRange.from_pitch.optional(),
+            from_time: noteRange.from_time.optional(),
+            time_span: noteRange.time_span.optional(),
+            pitch_span: noteRange.pitch_span.optional(),
         }
     })
-    async getClipNotes({ clip_id, from_pitch, from_time, time_span, pitch_span }: { clip_id: string, from_pitch: number, from_time: number, time_span: number, pitch_span: number }) {
-        const clip = getClipById(clip_id)
-        const notes = await getNotes(clip, from_pitch, pitch_span, from_time, time_span)
-        const abbreviatedNotes = notes.map(abbreviateNoteFields)
-        return Result.data(abbreviatedNotes)
+    async getClipNotes({ clip_id, since_rev, ...range }: { clip_id: string, since_rev?: string, from_pitch?: number, from_time?: number, time_span?: number, pitch_span?: number }) {
+        const fields = Object.values(range).filter(value => value !== undefined)
+        if (fields.length !== 0 && fields.length !== 4) throw ErrorTypes.INVALID_ARGUMENT('Supply all four range fields, or omit all for a full read')
+        const scope = fields.length ? z.object(noteRange).parse(range) : undefined
+        const state = await readMidiState(getClipById(clip_id), scope, since_rev)
+        return {
+            clip_id,
+            ...state,
+            notes: state.notes?.map(abbreviateNoteFields),
+            added: state.added?.map(abbreviateNoteFields),
+            modified: state.modified?.map(abbreviateNoteFields),
+        }
     }
 
     @tool({
         name: 'remove_clip_notes',
-        description: 'Remove clip notes by clip id',
+        description: 'Remove notes in a range. Requires current rev; on conflict reread and replan.',
         enableSnapshot: true,
-        paramsSchema: {
-            clip_id: z.string(),
-            from_pitch: z.number().min(0).max(127),
-            pitch_span: z.number().describe('The number of semitones to remove. Must be a value greater than 0.'),
-            from_time: z.number(),
-            time_span: z.number().describe('The number of beats to remove. Must be a value greater than 0.'),
-        }
+        paramsSchema: { clip_id: z.string(), expected_rev: expectedRevision, ...noteRange }
     })
-    async removeClipNotes({ clip_id, from_pitch, pitch_span, from_time, time_span, historyId }: {
-        clip_id: string
-        from_pitch: number
-        pitch_span: number
-        from_time: number
-        time_span: number
-        historyId: number
+    async removeClipNotes({ clip_id, expected_rev, historyId, ...range }: {
+        clip_id: string, expected_rev: string, historyId: number, from_pitch: number, pitch_span: number, from_time: number, time_span: number
     }) {
         const clip = getClipById(clip_id)
-        await createNoteSnapshot(clip, historyId)
-        await removeNotesExtended(clip, from_pitch, pitch_span, from_time, time_span)
-        return Result.ok()
+        return editMidiState(clip, expected_rev, 'remove_range', range, snapshotWriter(clip, historyId))
     }
 
     @tool({
         name: 'remove_notes_by_ids',
-        description: 'Remove notes by clip id and note ids',
+        description: 'Remove note IDs from the latest read. Requires current rev; on conflict reread and replan.',
         enableSnapshot: true,
-        paramsSchema: {
-            clip_id: z.string(),
-            note_ids: z.array(z.number()).describe('note ids, get from get_clip_notes'),
-        }
+        paramsSchema: { clip_id: z.string(), expected_rev: expectedRevision, note_ids: z.array(z.number().int().nonnegative()) }
     })
-    async removeClipNotesById({ clip_id, note_ids, historyId }: { clip_id: string, note_ids: number[], historyId: number }) {
+    async removeClipNotesById({ clip_id, expected_rev, note_ids, historyId }: { clip_id: string, expected_rev: string, note_ids: number[], historyId: number }) {
         const clip = getClipById(clip_id)
-        await createNoteSnapshot(clip, historyId)
-        await clip.removeNotesById(note_ids)
-        return Result.ok()
+        return editMidiState(clip, expected_rev, 'remove_ids', { note_ids }, snapshotWriter(clip, historyId))
     }
 
     @tool({
         name: 'add_notes_to_clip',
-        description: 'Add notes to clip by clip id',
+        description: 'Add notes using current rev, including for empty clips. Returns new rev and IDs in input order. On conflict reread and replan.',
         enableSnapshot: true,
-        paramsSchema: {
-            notes: z.array(NOTE).describe('[array] the notes to add.'),
-            clip_id: z.string()
-        }
+        paramsSchema: { clip_id: z.string(), expected_rev: expectedRevision, notes: z.array(newMidiNote) }
     })
-    async addClipNotes({ notes, clip_id, historyId }: { notes: Note[], clip_id: string, historyId: number }) {
+    async addClipNotes({ notes, clip_id, expected_rev, historyId }: { notes: Note[], clip_id: string, expected_rev: string, historyId: number }) {
         const clip = getClipById(clip_id)
-        await createNoteSnapshot(clip, historyId)
-        await clip.setNotes(notes)
-        return Result.ok()
+        return editMidiState(clip, expected_rev, 'add', { notes: basicNotes(notes) }, snapshotWriter(clip, historyId))
     }
 
     @tool({
         name: 'modify_clip_notes',
-        description: 'Modify clip notes by clip id',
+        description: 'Patch notes by ID: send only fields to change, plus current rev. On conflict reread and replan.',
         enableSnapshot: true,
-        paramsSchema: {
-            notes: z.array(NOTE_EXTENED).describe('[array] the notes to modify.'),
-            clip_id: z.string()
-        }
+        paramsSchema: { clip_id: z.string(), expected_rev: expectedRevision, notes: z.array(midiPatch) }
     })
-    async modifyClipNotes({ notes, clip_id, historyId }: { notes: NoteExtended[], clip_id: string, historyId: number }) {
+    async modifyClipNotes({ notes, clip_id, expected_rev, historyId }: { notes: MidiPatch[], clip_id: string, expected_rev: string, historyId: number }) {
         const clip = getClipById(clip_id)
-        await createNoteSnapshot(clip, historyId)
-        await clip.applyNoteModifications(notes)
-        return Result.ok()
+        return editMidiState(clip, expected_rev, 'modify', { notes }, snapshotWriter(clip, historyId))
     }
 
     @tool({
         name: 'replace_clip_notes',
-        description: 'Replace all notes in the clip with new notes',
+        description: 'Replace all notes. Requires rev from a whole-clip read. Supply exactly one note array; [] clears the clip. Returns new note IDs. On conflict reread and replan.',
         enableSnapshot: true,
         paramsSchema: {
             clip_id: z.string(),
-            notes: z.array(NOTE).optional().describe('[array] The new notes to replace existing notes with'),
-            notes_extended: z.array(NOTE_EXTENED).optional().describe('[array] Extended note data (Live 11+ only)')
+            expected_rev: expectedRevision,
+            notes: z.array(newMidiNote).optional(),
+            notes_extended: z.array(newExtendedMidiNote).optional()
         }
     })
-    async replaceClipNotes({ notes, clip_id, historyId, notes_extended }: {
-        notes: Note[],
-        clip_id: string,
-        historyId: number,
-        notes_extended: NoteExtended[]
+    async replaceClipNotes({ notes, clip_id, expected_rev, historyId, notes_extended }: {
+        notes?: Note[], clip_id: string, expected_rev: string, historyId: number, notes_extended?: z.infer<typeof newExtendedMidiNote>[]
     }) {
+        if ((notes === undefined) === (notes_extended === undefined)) throw ErrorTypes.INVALID_ARGUMENT('Supply exactly one of notes or notes_extended')
         const clip = getClipById(clip_id)
-        await createNoteSnapshot(clip, historyId)
-
-        const liveVersion = await ableton.application.get('major_version', true)
-
-        if (liveVersion >= 11) {
-            let noteToSet: NoteExtended[] = []
-            // Live 11+ supports extended notes and setNotesExtended
-            if (notes_extended && notes_extended.length > 0) {
-                noteToSet = notes_extended
-            } else {
-                // Convert basic notes to extended format for Live 11+
-                noteToSet = notes.map(note => NoteToNoteExtended(note))
-            }
-            await replaceClipNotesExtended(clip, noteToSet)
-        } else {
-            if (notes_extended && notes_extended.length > 0) {
-                throw new Error('Live 10 and below does not support extended notes')
-            }
-            // Live 10 and below: use legacy API
-            await clip.selectAllNotes()
-            await clip.replaceSelectedNotes(notes)
-        }
-
-        return Result.ok()
+        return editMidiState(clip, expected_rev, 'replace', { notes: notes_extended ?? basicNotes(notes!) }, snapshotWriter(clip, historyId))
     }
 
     @tool({
         name: 'write_notes_to_clips',
-        description: `Batch-write notes to multiple clips in one call instead of one add_notes_to_clip/replace_clip_notes
-round-trip per clip. mode: 'add' (default) mirrors add_notes_to_clip; mode: 'replace' mirrors replace_clip_notes. Each
-entry is isolated - one bad clip_id or write failure doesn't fail the rest of the batch. Note: unlike the single-clip
-tools, batch writes don't create an undo snapshot per clip.`,
-        paramsSchema: {
-            writes: z.array(z.object({
-                clip_id: z.string(),
-                notes: z.array(NOTE),
-                mode: z.enum(['add', 'replace']).optional().default('add'),
-            }))
-        }
+        description: 'Batch add/replace notes with a separate expected_rev for each clip. Replace requires full reads. Entries succeed/fail independently; no per-clip undo snapshot. On conflict reread only affected clips and replan.',
+        paramsSchema: { writes: z.array(z.object({
+            clip_id: z.string(), expected_rev: expectedRevision, notes: z.array(newMidiNote), mode: z.enum(['add', 'replace']).default('add')
+        })) }
     })
-    async writeNotesToClips({ writes }: { writes: { clip_id: string, notes: Note[], mode?: 'add' | 'replace' }[] }) {
-        const results = await Promise.all(writes.map(async ({ clip_id, notes, mode = 'add' }) => {
+    async writeNotesToClips({ writes }: { writes: { clip_id: string, expected_rev: string, notes: Note[], mode?: 'add' | 'replace' }[] }) {
+        const results = await Promise.all(writes.map(async ({ clip_id, expected_rev, notes, mode = 'add' }) => {
             try {
-                const clip = getClipById(clip_id)
-                if (mode === 'replace') {
-                    const liveVersion = await ableton.application.get('major_version', true)
-                    if (liveVersion >= 11) {
-                        await replaceClipNotesExtended(clip, notes.map(note => NoteToNoteExtended(note)))
-                    } else {
-                        await clip.selectAllNotes()
-                        await clip.replaceSelectedNotes(notes)
-                    }
-                } else {
-                    await clip.setNotes(notes)
-                }
-                return { clip_id, status: 'ok' as const }
+                return { clip_id, ...await editMidiState(getClipById(clip_id), expected_rev, mode, { notes: basicNotes(notes) }) }
             } catch (error) {
-                return { clip_id, status: 'error' as const, error: error instanceof Error ? error.message : String(error) }
+                return { clip_id, status: 'error', ...batchError(error) }
             }
         }))
         return Result.data(results)
@@ -229,21 +169,16 @@ tools, batch writes don't create an undo snapshot per clip.`,
 
     @tool({
         name: 'read_notes_from_clips',
-        description: `Batch-read all notes from multiple clips in one call instead of looping get_clip_notes. Always
-reads the whole clip (no from_pitch/from_time/time_span/pitch_span filtering). Each entry is isolated - one bad clip_id
-doesn't fail the rest of the batch.`,
-        paramsSchema: {
-            clip_ids: z.array(z.string()),
-        }
+        description: 'Read all notes and rev for each clip. Fields use the same abbreviations as get_clip_notes. Entries succeed/fail independently.',
+        paramsSchema: { clip_ids: z.array(z.string()) }
     })
     async readNotesFromClips({ clip_ids }: { clip_ids: string[] }) {
-        const results = await Promise.all(clip_ids.map(async (clip_id) => {
+        const results = await Promise.all(clip_ids.map(async clip_id => {
             try {
-                const clip = getClipById(clip_id)
-                const notes = await getNotes(clip, 0, 128, 0, 99999999999999)
-                return { clip_id, status: 'ok' as const, notes: notes.map(abbreviateNoteFields) }
+                const state = await readMidiState(getClipById(clip_id))
+                return { clip_id, status: 'ok', rev: state.rev, notes: state.notes.map(abbreviateNoteFields), context: state.context }
             } catch (error) {
-                return { clip_id, status: 'error' as const, error: error instanceof Error ? error.message : String(error) }
+                return { clip_id, status: 'error', ...batchError(error) }
             }
         }))
         return Result.data(results)
@@ -251,57 +186,73 @@ doesn't fail the rest of the batch.`,
 
     @tool({
         name: 'set_clips_property',
-        description: 'batch set clip property',
+        description: 'Batch set clip properties. MIDI clips require expected_rev from a whole-clip read; audio clips do not. Returns per-clip results.',
         paramsSchema: {
             clips: z.array(z.object({
                 clip_id: z.string(),
                 property: ClipSettableProp,
+                expected_rev: expectedRevision.optional(),
             }))
         }
     })
-    async setClipProperty({ clips }: { clips: { clip_id: string, property: z.infer<typeof ClipSettableProp> }[] }) {
-        await batchModifyClipProp(clips)
-        return Result.ok()
+    async setClipProperty({ clips }: { clips: { clip_id: string, expected_rev?: string, property: z.infer<typeof ClipSettableProp> }[] }) {
+        return Result.data(await Promise.all(clips.map(async ({ clip_id, expected_rev, property }) => {
+            try {
+                const clip = getClipById(clip_id)
+                if (await clip.get('is_midi_clip', false)) {
+                    return { clip_id, ...await editMidiState(clip, expected_rev!, 'properties', property) }
+                }
+                await modifyClipProp(clip, property)
+                return { clip_id, status: 'ok' }
+            } catch (error) {
+                return { clip_id, status: 'error', ...batchError(error) }
+            }
+        })))
     }
 
     @tool({
         name: 'crop_clip',
-        description: `Crops the clip. The region that is cropped depends on whether the clip is looped or not. 
-            If looped, the region outside of the loop is removed. If not looped, 
+        description: `MIDI clips require expected_rev from a full read. After success reread notes. Crops the clip. The region that is cropped depends on whether the clip is looped or not.
+            If looped, the region outside of the loop is removed. If not looped,
             the region outside the start and end markers is removed.`,
         paramsSchema: {
             clip_id: z.string(),
+            expected_rev: expectedRevision.optional(),
         }
     })
-    async cropClip({ clip_id }: { clip_id: string }) {
+    async cropClip({ clip_id, expected_rev }: { clip_id: string, expected_rev?: string }) {
         const clip = getClipById(clip_id)
+        if (await clip.get('is_midi_clip', false)) return editMidiState(clip, expected_rev!, 'crop')
         await clip.crop()
         return Result.ok()
     }
 
     @tool({
         name: 'duplicate_clip_loop',
-        description: `Makes the loop twice as long and duplicates notes and envelopes. 
+        description: `MIDI clips require expected_rev from a full read. After success reread notes. Makes the loop twice as long and duplicates notes and envelopes.
         Duplicates the clip start/end range if the clip is not looped.`,
         paramsSchema: {
             clip_id: z.string(),
+            expected_rev: expectedRevision.optional(),
         }
     })
-    async duplicateLoop({ clip_id }: { clip_id: string }) {
+    async duplicateLoop({ clip_id, expected_rev }: { clip_id: string, expected_rev?: string }) {
         const clip = getClipById(clip_id)
+        if (await clip.get('is_midi_clip', false)) return editMidiState(clip, expected_rev!, 'duplicate_loop')
         await clip.duplicateLoop()
         return Result.ok()
     }
 
     @tool({
         name: 'duplicate_clip_region',
-        description: `Duplicates the notes in the specified region to the destination_time.
+        description: `Requires expected_rev from a full read; after success reread notes. Duplicates the notes in the specified region to the destination_time.
             Only notes of the specified pitch are duplicated if pitch is not -1.
             If the transposition_amount is not 0, the notes in the region will be
             transposed by the transposition_amount of semitones.
             Raises an error on audio clips..`,
         paramsSchema: {
             clip_id: z.string(),
+            expected_rev: expectedRevision,
             region_start: z.number(),
             region_end: z.number(),
             destination_time: z.number(),
@@ -309,8 +260,9 @@ doesn't fail the rest of the batch.`,
             transposition_amount: z.number(),
         }
     })
-    async duplicateRegion({ clip_id, region_start, region_end, destination_time, pitch, transposition_amount }: {
+    async duplicateRegion({ clip_id, expected_rev, region_start, region_end, destination_time, pitch, transposition_amount }: {
         clip_id: string,
+        expected_rev: string,
         region_start: number,
         region_end: number,
         destination_time: number,
@@ -318,14 +270,9 @@ doesn't fail the rest of the batch.`,
         transposition_amount: number
     }) {
         const clip = getClipById(clip_id)
-        await clip.duplicateRegion(
-            region_start,
-            region_end,
-            destination_time,
-            pitch,
-            transposition_amount
-        )
-        return Result.ok()
+        return editMidiState(clip, expected_rev, 'duplicate_region', {
+            region_start, region_length: region_end - region_start, destination_time, pitch, transposition_amount
+        })
     }
 }
 
